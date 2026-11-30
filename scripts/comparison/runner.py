@@ -147,6 +147,17 @@ SIMPLE_PATTERNS_TESTS = [
     "store_unpack_interleave",
     "vmv_red_vmv",
     "vmv_v_i_store",
+    "vmv_x_s_store",
+    "vmacc_inplace_ilp",
+    "vsext_fanout_ilp",
+    "branch",
+    "load_pair_store",
+    "load_vmvnr_store",
+    "load_seg_unit",
+    "load_stride_store",
+    "load_idx_store",
+    "load_mask_elemwise",
+    "load_sld_store",
 ]
 
 
