@@ -1,12 +1,46 @@
 #!/usr/bin/env python3
+"""Compact the generated per-instruction scheduling functions into groups.
 
+M2-ISA-R-Perf emits one scheduling-function lambda per instruction into
+``<variant>_SchedulingFunction.cpp``. Instructions of the same group (see
+``instrgroups.py``) share identical bodies, so this script
+
+* extracts the body of the first instruction of every group into a function
+  ``void <Group>(PerformanceModel *)`` (``<variant>_GroupSchedulingFunction.cpp``
+  plus header), turning the per-register vector pipeline section into a loop
+  over batches (one batch per vector register), and
+* rewrites the scheduling functions so that each lambda only calls its group
+  function (``<variant>_ResultSchedulingFunction.cpp``).
+
+All outputs of a variant are built in memory and only written once the whole
+input was processed successfully, so a malformed input never leaves partially
+written sources behind.
+"""
+
+import argparse
+import os
 import pathlib
-from typing import TextIO
+import re
+import sys
+
 from instrgroups import group_mapping
 
-batch_model_name = "perfModel->vectorBatchHandModel"
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
-group_batch_fun_mapping = {
+# The perf-sim workspace lives under <repo>/etiss-pe/etiss-perf-sim in this repo
+# (the original repo used <repo>/etiss_perfsim directly).
+ETISS_PERFSIM_DIR = pathlib.Path(__file__).parent.parent / "etiss-pe" / "etiss-perf-sim"
+VARIANTS_DIR = ETISS_PERFSIM_DIR / "etiss_plugins/SoftwareEvalLib/libs/backends/variants"
+VLENS = [64, 128, 256, 512, 1024]
+
+BATCH_MODEL = "perfModel->vectorBatchHandModel"
+
+# Number of batches (vector registers processed one after another) per group,
+# as a VectorBatchHandModel getter. Every group with a batched pipeline section
+# needs an entry.
+BATCH_COUNT = {
     "V_vmv_v_xi": "getLmul()",
     "V_vmv_regs": "getNfSimm5()",
     "V_vmv_s_x": "one()",
@@ -51,288 +85,392 @@ group_batch_fun_mapping = {
     "V_XRESULT": "one()",
 }
 
-# The perf-sim workspace lives under <repo>/etiss-pe/etiss-perf-sim in this repo
-# (the original repo used <repo>/etiss_perfsim directly).
-ETISS_PERFSIM_DIR = pathlib.Path(__file__).parent.parent / "etiss-pe" / "etiss-perf-sim"
-VARIANTS_DIR = (
-    ETISS_PERFSIM_DIR / "etiss_plugins/SoftwareEvalLib/libs/backends/variants"
-)
-VLENS = [64, 128, 256, 512, 1024]
+# Default rewrite of register-operand getters inside the batch loop: batch i
+# depends on register i of each operand group (and writes register i of vd).
+BATCH_GETTERS = {
+    "getVs1()": "getVs1(batch_i)",
+    "getVs2()": "getVs2(batch_i)",
+    "getVs3()": "getVs3(batch_i)",
+    "setVd(": "setVd(batch_i,",
+}
+
+# Per-group exceptions to BATCH_GETTERS, for operands whose register group
+# does not line up one-to-one with the batches.
+_INDEXED_GETTERS = {
+    # The index operand (vs2) has its own EMUL (index EEW / SEW * LMUL) and is
+    # re-read for every segment field, so batch i (data register i) does not
+    # simply depend on index register i.
+    "getVs2()": "getIndexVs2(batch_i)",
+}
+GROUP_BATCH_GETTERS = {
+    "V_Load_Index": _INDEXED_GETTERS,
+    "V_Load_Index_Seg": _INDEXED_GETTERS,
+    "V_Store_Index": _INDEXED_GETTERS,
+    "V_Store_Index_Seg": _INDEXED_GETTERS,
+}
+
+# Models whose delay depends on data of the whole instruction; inside the batch
+# loop they are asked for the share of one batch.
+PER_BATCH_DELAY_MODELS = ("vectorLSElmDelay", "vectorCompressDelay")
+
+# ---------------------------------------------------------------------------
+# Input patterns
+# ---------------------------------------------------------------------------
+
+# Instruction name line of a scheduling function definition, e.g. '  "vle8_v",'
+INSN_NAME_RE = re.compile(r'^\s*"([^"]+)",\s*$')
+# Start/end of the batched (per-register) pipeline section of a vector group
+BATCH_START_RE = re.compile(r"// V[12]_Unpack")
+BATCH_END_RE = re.compile(r"perfModel->(V[12])_Pack_stg = n_\1_Pack_stg;")
+# Declaration of a pipeline variable, e.g. 'uint64_t n_V1_Unpack_Fixed;'
+VAR_DECL_RE = re.compile(r"^\s*uint64_t\s+(\w+)\s*;\s*$")
+# First batched computation: '<var> = <previous stage> + <unpack delay>;'
+UNPACK_CALC_RE = re.compile(r"^\s*(n_(V[12])_Unpack_\w+)\s*=\s*[^+]*\+\s*(.*);\s*$")
+# Use (not assignment) of an operand-ready microaction inside the unpack stage
+OPERAND_REQ_USE_RE = re.compile(r"(n_uA_V[12]_Unpack_Req_Vs[123])(?=\s*,)")
+# Dispatch stage of the vector pipelines
+DISP_STAGE = "n_V_DISP_stg ="
+
+DEF_FUNCTION_MARKER = "static SchedulingFunction *schedulingFunction__def"
+GROUP_BODY_START = "// Enter"
+
+
+class CompactionError(RuntimeError):
+    """The scheduling function source does not have the expected structure."""
 
 
 def zvl(vlen: int) -> str:
     return f"Vicuna_zvl{vlen}b"
 
 
-def get_header_cpp(vlen: int):
-    return f"""
-#include <algorithm>
-#include <cstdint>
-#include "PerformanceModel.h"
-#include "{zvl(vlen)}_PerformanceModel.h"
-
-namespace {zvl(vlen)} {{
-"""
+# ---------------------------------------------------------------------------
+# Line transformations
+# ---------------------------------------------------------------------------
 
 
-def get_header_hpp(vlen: int):
-    return f"""
-#include "PerformanceModel.h"
+def add_dispatch_pack_dependency(line: str) -> str:
+    """Make the vector dispatch stage wait for the pack stage of its pipeline.
 
-namespace {zvl(vlen)} {{
-"""
-
-
-def write_cmake(path: pathlib.Path, vlen: int):
-    with open(path, "w", encoding="utf-8") as cmake:
-        cmake.write(f"""
-TARGET_SOURCES(SWEVAL_BACKENDS_LIB PRIVATE
-    src/{zvl(vlen)}_Channel.cpp
-    src/{zvl(vlen)}_InstructionPrinters.cpp
-    src/{zvl(vlen)}_Printer.cpp
-    src/{zvl(vlen)}_GroupSchedulingFunction.cpp
-    src/{zvl(vlen)}_ResultSchedulingFunction.cpp
-    src/{zvl(vlen)}_PerformanceModel.cpp
-)
-
-TARGET_INCLUDE_DIRECTORIES(SWEVAL_BACKENDS_LIB PRIVATE
-include
-)
-""")
+    The generated description has no such dependency; the V1 pipeline (LSU)
+    additionally needs two cycles between pack and the next dispatch.
+    """
+    if DISP_STAGE not in line:
+        return line
+    if "V1" in line:
+        return line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V1_Pack_stg + 2")
+    return line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V2_Pack_stg")
 
 
-def batch_static_replace(line: str) -> str:
-    line = line.replace("getVs1()", "getVs1(batch_i)")
-    line = line.replace("getVs2()", "getVs2(batch_i)")
-    line = line.replace("getVs3()", "getVs3(batch_i)")
-    line = line.replace("setVd(", "setVd(batch_i,")
-
-    # Dependencies need the unpacking delay
-    # line = line.replace("V1_Unpack_Fixed =", "V1_Unpack_Fixed = perfModel->vectorFixedDelayV1.getDelay() + ")
-    line = line.replace(
-        "perfModel->V1_Subpipe,",
-        "(batch_i == 0) * (perfModel->V1_Subpipe + 1),",
-    )
-    line = line.replace(
-        "perfModel->V2_Subpipe,",
-        "(batch_i == 0) * (perfModel->V2_Subpipe + 1),",
-    )
+def to_batch_line(line: str, group: str) -> str:
+    """Rewrite a line of the batched section for use inside the batch loop."""
+    getters = {**BATCH_GETTERS, **GROUP_BATCH_GETTERS.get(group, {})}
+    for single, batched in getters.items():
+        line = line.replace(single, batched)
+    # The previous instruction's subpipe only blocks the first batch; later
+    # batches are ordered by the loop itself.
+    for pipe in ("V1", "V2"):
+        line = line.replace(
+            f"perfModel->{pipe}_Subpipe,",
+            f"(batch_i == 0) * (perfModel->{pipe}_Subpipe + 1),",
+        )
     return line
 
 
-def write_batch_computations(batch_calc_stack: list, first_var: str, group_cpp: TextIO):
-    delay_fun = ""
-    for calc_line in batch_calc_stack:
-        pipe = "V1" if "V1" in calc_line else "V2"
-        if f"{first_var} =" in calc_line:
-            delay_fun = calc_line[calc_line.find("+") + 1 :].strip()[:-1]
-            calc_line = f"{first_var} = (batch_i == 0 ? n_V_DISP_stg : n_{pipe}_Unpack_stg) + {delay_fun};\n"
-        elif any(req in calc_line for req in ["Req_Vs1,", "Req_Vs2,", "Req_Vs3,"]):
-            calc_line = calc_line.replace("Req_Vs1", f"Req_Vs1 + {delay_fun}")
-            calc_line = calc_line.replace("Req_Vs2", f"Req_Vs2 + {delay_fun}")
-            calc_line = calc_line.replace("Req_Vs3", f"Req_Vs3 + {delay_fun}")
-        group_cpp.write(calc_line)
+# ---------------------------------------------------------------------------
+# Group function extraction
+# ---------------------------------------------------------------------------
 
 
-def write_batch(
-    group_cpp: TextIO,
-    current_grp: str,
-    batch_var_stack: list[str],
-    batch_calc_stack: list[str],
-):
-    group_cpp.write("// Batched Pipeline Variables\n")
-    for var_line in batch_var_stack:
-        group_cpp.write(var_line)
-    first_var = batch_var_stack[0].strip().split(" ")[1][:-1]
-    group_cpp.write("// Batched Pipeline Calculation Loop\n")
-    group_cpp.write(
-        f"for (size_t batch_i = 0; batch_i < {batch_model_name}.{group_batch_fun_mapping[current_grp]}; batch_i++) {{\n"
-    )
-    # Data-dependent delays (element-wise memory accesses, vcompress) are
-    # computed per batch out of the batch count
-    n_batches = f"{batch_model_name}.{group_batch_fun_mapping[current_grp]}"
-    for model in ("vectorLSElmDelay", "vectorCompressDelay"):
-        batch_calc_stack[:] = [
-            line.replace(
-                f"perfModel->{model}.getDelay()",
-                f"perfModel->{model}.getDelay(batch_i, {n_batches})",
-            )
-            for line in batch_calc_stack
-        ]
-    write_batch_computations(batch_calc_stack, first_var, group_cpp)
-    batch_var_stack.clear()
-    batch_calc_stack.clear()
-    group_cpp.write("}\n")
-    group_cpp.write("// End Batch Loop")
+class BatchSection:
+    """Collects the batched pipeline section of a group and renders the loop."""
 
+    def __init__(self, group: str):
+        self.group = group
+        self.declarations: list[str] = []
+        self.computations: list[str] = []
 
-def batch_start_condition(line: str) -> bool:
-    return "// V1_Unpack" in line or "// V2_Unpack" in line
-
-
-def batch_end_condition(line: str) -> bool:
-    return (
-        "perfModel->V2_Pack_stg = n_V2_Pack_stg;" in line
-        or "perfModel->V1_Pack_stg = n_V1_Pack_stg;" in line
-    )
-
-
-def process_batch_line(
-    line: str, batch_var_stack: list[str], batch_calc_stack: list[str]
-) -> None:
-    # Use getters with batch parameter
-    line = batch_static_replace(line)
-    if "uint64_t" in line and "=" not in line:
-        # Variable
-        batch_var_stack.append(line)
-    else:
-        # Computation line
-        batch_calc_stack.append(line)
-
-
-def found_extraction_fun(
-    line: str, extraction_mapping: dict, group_cpp: TextIO, group_hpp: TextIO, vlen: int
-) -> bool:
-    for group, single in extraction_mapping.items():
-        if f'"{single}"' in line:
-            group_cpp.write(
-                f"void {group}(PerformanceModel *perfModel_) {{\n{zvl(vlen)}_PerformanceModel *perfModel = static_cast<{zvl(vlen)}_PerformanceModel *>(perfModel_);\n"
-            )
-            group_hpp.write(f"void {group}(PerformanceModel *perfModel_);\n\n")
-            return True
-    return False
-
-
-def hack_disp_dependency(line: str) -> str:
-    if "n_V_DISP_stg =" in line:
-        if "V1" in line:
-            line = line.replace(
-                "n_Dispatcher", "n_Dispatcher, perfModel->V1_Pack_stg + 2"
-            )
+    def add(self, line: str) -> None:
+        line = to_batch_line(line, self.group)
+        if VAR_DECL_RE.match(line):
+            self.declarations.append(line)
         else:
-            line = line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V2_Pack_stg")
-    return line
+            self.computations.append(line)
+
+    def render(self) -> str:
+        if self.group not in BATCH_COUNT:
+            raise CompactionError(
+                f"group {self.group} has a batched pipeline section but no "
+                "entry in BATCH_COUNT"
+            )
+        if not self.declarations:
+            raise CompactionError(f"empty batched section in group {self.group}")
+
+        n_batches = f"{BATCH_MODEL}.{BATCH_COUNT[self.group]}"
+        out = ["// Batched Pipeline Variables\n", *self.declarations]
+        out.append("// Batched Pipeline Calculation Loop\n")
+        out.append(f"for (size_t batch_i = 0; batch_i < {n_batches}; batch_i++) {{\n")
+        out.extend(self._render_computations(n_batches))
+        out.append("}\n")
+        out.append("// End Batch Loop")
+        return "".join(out)
+
+    def _render_computations(self, n_batches: str) -> list[str]:
+        first_var = VAR_DECL_RE.match(self.declarations[0]).group(1)
+        unpack_delay = None
+        out = []
+        for line in self.computations:
+            for model in PER_BATCH_DELAY_MODELS:
+                line = line.replace(
+                    f"perfModel->{model}.getDelay()",
+                    f"perfModel->{model}.getDelay(batch_i, {n_batches})",
+                )
+
+            calc = UNPACK_CALC_RE.match(line)
+            if calc and calc.group(1) == first_var:
+                # Batch 0 starts after dispatch, every further batch after the
+                # unpack of the previous one.
+                _, pipe, unpack_delay = calc.groups()
+                line = (
+                    f"{first_var} = (batch_i == 0 ? n_V_DISP_stg : n_{pipe}_Unpack_stg)"
+                    f" + {unpack_delay};\n"
+                )
+            elif OPERAND_REQ_USE_RE.search(line):
+                # An operand register becoming ready only lets its batch start
+                # unpacking, so the unpack delay still applies after it.
+                if unpack_delay is None:
+                    raise CompactionError(
+                        f"operand dependency before the unpack delay in group "
+                        f"{self.group}: {line.strip()}"
+                    )
+                line = OPERAND_REQ_USE_RE.sub(rf"\1 + {unpack_delay}", line)
+            out.append(line)
+        return out
 
 
-def main():
+class GroupExtractor:
+    """Copies the body of each group's first instruction into a group function."""
 
-    extraction_mapping: dict = {
-        igroup: insns[0] for igroup, insns in group_mapping.items()
+    def __init__(self, vlen: int):
+        self.vlen = vlen
+        # First instruction of each group -> group
+        self.representatives = {insns[0]: group for group, insns in group_mapping.items()}
+        self.cpp = [
+            "\n#include <algorithm>\n#include <cstdint>\n"
+            '#include "PerformanceModel.h"\n'
+            f'#include "{zvl(vlen)}_PerformanceModel.h"\n\n'
+            f"namespace {zvl(vlen)} {{\n"
+        ]
+        self.hpp = [f'\n#include "PerformanceModel.h"\n\nnamespace {zvl(vlen)} {{\n']
+        self.extracted: set[str] = set()
+        self.group: str | None = None  # group being extracted
+        self.in_body = False  # past the '// Enter' marker
+        self.brace_depth = 0
+        self.batch: BatchSection | None = None
+
+    def feed(self, line: str, insn: str | None) -> None:
+        if self.group is None:
+            if insn in self.representatives:
+                self._begin(self.representatives[insn])
+            return
+
+        if not self.in_body:
+            if GROUP_BODY_START in line:
+                self.in_body = True
+                self.brace_depth = 1
+            return
+
+        self.brace_depth += line.count("{") - line.count("}")
+        if self.brace_depth <= 0:
+            self._end()
+            return
+
+        if self.batch is not None:
+            self.batch.add(line)
+        else:
+            self.cpp.append(line)
+
+        if self.batch is None:
+            # Further '// V*_Unpack...' comments inside the section are no new start
+            if BATCH_START_RE.search(line):
+                self.batch = BatchSection(self.group)
+        elif BATCH_END_RE.search(line):
+            self.cpp.append(self.batch.render())
+            self.batch = None
+
+    def _begin(self, group: str) -> None:
+        model = f"{zvl(self.vlen)}_PerformanceModel"
+        self.cpp.append(
+            f"void {group}(PerformanceModel *perfModel_) {{\n"
+            f"{model} *perfModel = static_cast<{model} *>(perfModel_);\n"
+        )
+        self.hpp.append(f"void {group}(PerformanceModel *perfModel_);\n\n")
+        self.group = group
+
+    def _end(self) -> None:
+        if self.batch is not None:
+            raise CompactionError(f"unterminated batched section in group {self.group}")
+        self.cpp.append("}\n\n")
+        self.extracted.add(self.group)
+        self.group = None
+        self.in_body = False
+
+    def finish(self) -> tuple[str, str]:
+        if self.group is not None:
+            raise CompactionError(f"input ended inside group function {self.group}")
+        missing = set(group_mapping) - self.extracted
+        if missing:
+            print(
+                f"warning: {zvl(self.vlen)}: no scheduling function found for groups "
+                + ", ".join(sorted(missing)),
+                file=sys.stderr,
+            )
+        self.cpp.append("} // Namespace")
+        self.hpp.append("} // Namespace")
+        return "".join(self.cpp), "".join(self.hpp)
+
+
+# ---------------------------------------------------------------------------
+# Result scheduling functions
+# ---------------------------------------------------------------------------
+
+
+class ResultWriter:
+    """Replaces the body of each scheduling function by a call of its group."""
+
+    def __init__(self, vlen: int):
+        self.vlen = vlen
+        self.out: list[str] = []
+        self.included = False
+        self.skipping = False  # inside a replaced function body
+        self.paren_depth = 0
+
+    def is_body_start(self, line: str) -> bool:
+        model = f"{zvl(self.vlen)}_PerformanceModel"
+        return f"{model} *perfModel" in line or f"{model}* perfModel" in line
+
+    def feed(self, line: str, group: str | None) -> None:
+        if not self.included and "namespace" in line and "//" not in line:
+            self.out.append(f'#include "{zvl(self.vlen)}_GroupSchedulingFunction.hpp"\n\n')
+            self.included = True
+
+        if self.is_body_start(line):
+            if group is None:
+                raise CompactionError(f"scheduling function without known group: {line.strip()}")
+            self.out.append(f"\t{group}(perfModel_);\n")
+            self.skipping = True
+            self.paren_depth = 1
+
+        if self.skipping:
+            # The body ends with the parenthesis closing 'new SchedulingFunction('
+            self.paren_depth += line.count("(") - line.count(")")
+            if self.paren_depth > 0:
+                return
+            self.skipping = False
+            if "}" not in line and line.strip():
+                self.out.append("}")
+
+        self.out.append(line)
+
+    def finish(self) -> str:
+        if self.skipping:
+            raise CompactionError("input ended inside a scheduling function body")
+        return "".join(self.out)
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+
+def cmake_lists(vlen: int) -> str:
+    sources = "".join(
+        f"    src/{zvl(vlen)}_{name}.cpp\n"
+        for name in (
+            "Channel",
+            "InstructionPrinters",
+            "Printer",
+            "GroupSchedulingFunction",
+            "ResultSchedulingFunction",
+            "PerformanceModel",
+        )
+    )
+    return (
+        "\nTARGET_SOURCES(SWEVAL_BACKENDS_LIB PRIVATE\n"
+        f"{sources})\n\n"
+        "TARGET_INCLUDE_DIRECTORIES(SWEVAL_BACKENDS_LIB PRIVATE\ninclude\n)\n"
+    )
+
+
+def compact_variant(sched_cpp: str, vlen: int) -> dict[str, str]:
+    """Return {file name: content} of all outputs for one variant."""
+    insn_to_group = {insn: group for group, insns in group_mapping.items() for insn in insns}
+    extractor = GroupExtractor(vlen)
+    result = ResultWriter(vlen)
+
+    group = None  # group of the scheduling function being processed
+    lines = iter(sched_cpp.splitlines(keepends=True))
+    for line in lines:
+        name = INSN_NAME_RE.match(line)
+        insn = name.group(1) if name else None
+        if insn in insn_to_group:
+            group = insn_to_group[insn]
+
+        line = add_dispatch_pack_dependency(line)
+        result.feed(line, group)
+        extractor.feed(line, insn)
+
+        if DEF_FUNCTION_MARKER in line:
+            # The default scheduling function and everything after it is
+            # copied verbatim.
+            result.out.extend(lines)
+            break
+
+    group_cpp, group_hpp = extractor.finish()
+    return {
+        f"src/{zvl(vlen)}_GroupSchedulingFunction.cpp": group_cpp,
+        f"src/{zvl(vlen)}_GroupSchedulingFunction.hpp": group_hpp,
+        f"src/{zvl(vlen)}_ResultSchedulingFunction.cpp": result.finish(),
+        "CMakeLists.txt": cmake_lists(vlen),
     }
 
-    for vlen in VLENS:
-        variant_dir = VARIANTS_DIR / zvl(vlen)
-        src_dir = variant_dir / "src"
-        orig_sched_cpp = src_dir / f"{zvl(vlen)}_SchedulingFunction.cpp"
-        result_sched_cpp = src_dir / f"{zvl(vlen)}_ResultSchedulingFunction.cpp"
-        group_sched_cpp = src_dir / f"{zvl(vlen)}_GroupSchedulingFunction.cpp"
-        group_sched_hpp = src_dir / f"{zvl(vlen)}_GroupSchedulingFunction.hpp"
-        cmake_path = variant_dir / "CMakeLists.txt"
 
-        with open(orig_sched_cpp, "r", encoding="utf-8") as orig_cpp, open(
-            group_sched_cpp, "w", encoding="utf-8"
-        ) as group_cpp, open(
-            result_sched_cpp, "w", encoding="utf-8"
-        ) as result_cpp, open(
-            group_sched_hpp, "w", encoding="utf-8"
-        ) as group_hpp:
-            group_cpp.write(get_header_cpp(vlen))
-            group_hpp.write(get_header_hpp(vlen))
+def write_atomic(path: pathlib.Path, content: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
 
-            active_extraction = False
-            printout = False
-            in_batch = False
-            batch_var_stack = []
-            batch_calc_stack = []
-            fun_copy = True
-            inline = False
-            result_paren_level = 0
-            group_cparen_level = 0
-            current_grp = ""
-            for i, line in enumerate(orig_cpp):
 
-                if inline:
-                    result_cpp.write(line)
-                    continue
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--variants-dir",
+        type=pathlib.Path,
+        default=None,
+        help=f"directory containing the Vicuna_zvl<VLEN>b variants (default: {VARIANTS_DIR})",
+    )
+    parser.add_argument(
+        "--vlen",
+        type=int,
+        action="append",
+        choices=VLENS,
+        help="only process this VLEN (repeatable, default: all)",
+    )
+    args = parser.parse_args(argv)
+    variants_dir = args.variants_dir or VARIANTS_DIR
 
-                if "namespace" in line and "//" not in line:
-                    result_cpp.write(
-                        f'#include "{zvl(vlen)}_GroupSchedulingFunction.hpp"\n\n'
-                    )
-
-                # Greedily update vector instruction
-                for grp, grp_insns in group_mapping.items():
-                    for insn in grp_insns:
-                        if f'"{insn}"' in line:
-                            current_grp = grp
-
-                if "static SchedulingFunction *schedulingFunction__def" in line:
-                    inline = True
-                    fun_copy = True
-
-                if (
-                    f"{zvl(vlen)}_PerformanceModel *perfModel" in line
-                    or f"{zvl(vlen)}_PerformanceModel* perfModel" in line
-                ):
-                    # Insert call in vector scheduling function
-                    result_cpp.write(f"\t{current_grp}(perfModel_);\n")
-                    fun_copy = False
-                    result_paren_level = 1
-
-                result_paren_level += line.count("(")
-                result_paren_level -= line.count(")")
-
-                if result_paren_level <= 0:
-                    if not fun_copy and not "}" in line and line.strip():
-                        result_cpp.write("}")
-                    fun_copy = True
-
-                # To not break the script, add dependency to V*_Pack_stage to DISP
-                line = hack_disp_dependency(line)
-
-                if fun_copy:
-                    result_cpp.write(line)
-
-                # Vector extracting
-                if not active_extraction:
-                    active_extraction = found_extraction_fun(
-                        line, extraction_mapping, group_cpp, group_hpp, vlen
-                    )
-                else:
-                    if not printout:
-                        if "// Enter" in line:
-                            group_cparen_level = 1
-                            printout = True
-                    else:
-                        group_cparen_level += line.count("{")
-                        group_cparen_level -= line.count("}")
-                        if group_cparen_level <= 0:
-                            # End extraction
-                            active_extraction = False
-                            printout = False
-                            group_cpp.write("}\n\n")
-                            continue
-
-                        if in_batch:
-                            process_batch_line(line, batch_var_stack, batch_calc_stack)
-                        else:
-                            group_cpp.write(line)
-
-                        if batch_start_condition(line):
-                            in_batch = True
-                        if batch_end_condition(line):
-                            in_batch = False
-                            write_batch(
-                                group_cpp,
-                                current_grp,
-                                batch_var_stack,
-                                batch_calc_stack,
-                            )
-
-            group_cpp.write("} // Namespace")
-            group_hpp.write("} // Namespace")
-            write_cmake(cmake_path, vlen)
+    for vlen in args.vlen or VLENS:
+        variant_dir = variants_dir / zvl(vlen)
+        sched_cpp = variant_dir / "src" / f"{zvl(vlen)}_SchedulingFunction.cpp"
+        try:
+            outputs = compact_variant(sched_cpp.read_text(encoding="utf-8"), vlen)
+        except (OSError, CompactionError) as err:
+            print(f"error: {zvl(vlen)}: {err}", file=sys.stderr)
+            return 1
+        for rel_path, content in outputs.items():
+            write_atomic(variant_dir / rel_path, content)
+        print(f"{zvl(vlen)}: wrote {len(outputs)} files")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
