@@ -283,6 +283,8 @@ group_mapping = {
     "V_SLD_Up": ["vslideup_vx", "vslide1up_vx", "vslideup_vi"],
     "V_SLD_Down": ["vslidedown_vx", "vslide1down_vx", "vslidedown_vi"],
     "V_ELEM": ["vcompress_vm"],
+    "V_GATHER_vv": ["vrgather_vv", "vrgatherei16_vv"],
+    "V_GATHER_vx": ["vrgather_vx", "vrgather_vi"],
     "V_XRESULT": ["vfirst_m", "vcpop_m"],
     "V_INDEX": ["vid_v", "viota_m"],
     "V_vsetivli": ["vsetivli"],

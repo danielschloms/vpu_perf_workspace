@@ -158,6 +158,7 @@ SIMPLE_PATTERNS_TESTS = [
     "load_idx_store",
     "load_mask_elemwise",
     "load_sld_store",
+    "load_gather_store",
 ]
 
 

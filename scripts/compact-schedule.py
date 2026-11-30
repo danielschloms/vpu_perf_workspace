@@ -45,6 +45,8 @@ group_batch_fun_mapping = {
     "V_SLD_Up": "getLmul()",
     "V_SLD_Down": "getLmul()",
     "V_ELEM": "getLmul()",
+    "V_GATHER_vv": "getLmul()",
+    "V_GATHER_vx": "getLmul()",
     "V_INDEX": "getLmul()",
     "V_XRESULT": "one()",
 }
@@ -146,15 +148,17 @@ def write_batch(
     group_cpp.write(
         f"for (size_t batch_i = 0; batch_i < {batch_model_name}.{group_batch_fun_mapping[current_grp]}; batch_i++) {{\n"
     )
-    # Element-wise memory delays are computed per batch out of the batch count
+    # Data-dependent delays (element-wise memory accesses, vcompress) are
+    # computed per batch out of the batch count
     n_batches = f"{batch_model_name}.{group_batch_fun_mapping[current_grp]}"
-    batch_calc_stack[:] = [
-        line.replace(
-            "perfModel->vectorLSElmDelay.getDelay()",
-            f"perfModel->vectorLSElmDelay.getDelay(batch_i, {n_batches})",
-        )
-        for line in batch_calc_stack
-    ]
+    for model in ("vectorLSElmDelay", "vectorCompressDelay"):
+        batch_calc_stack[:] = [
+            line.replace(
+                f"perfModel->{model}.getDelay()",
+                f"perfModel->{model}.getDelay(batch_i, {n_batches})",
+            )
+            for line in batch_calc_stack
+        ]
     write_batch_computations(batch_calc_stack, first_var, group_cpp)
     batch_var_stack.clear()
     batch_calc_stack.clear()
