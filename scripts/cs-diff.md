@@ -44,6 +44,8 @@ A standalone C++ test checked these cases (VLEN=128), all passing:
 
 Register numbers are relative to `vs2`.
 
+**Follow-up: unit-stride misalignment (fix 2).** `vectorLSUnitDelay` was added to `PER_BATCH_DELAY_MODELS`. `V_Load`/`V_Store` now use the new `V1_Unpack_Unit` resource (model `models/Vicuna2/VectorLSUnitDelay.h`, trace `rs1_data`) instead of `V1_Unpack_Fixed`, so their unpack delay is generated as `vectorLSUnitDelay.getDelay(batch_i, <n_batches>)`. The script itself needed no other change: the new resource name already matches `UNPACK_CALC_RE` and `BATCH_START_RE`.
+
 ## Behaviour changes besides the output
 
 | | Before | After |

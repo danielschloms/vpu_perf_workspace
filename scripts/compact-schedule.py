@@ -111,7 +111,7 @@ GROUP_BATCH_GETTERS = {
 
 # Models whose delay depends on data of the whole instruction; inside the batch
 # loop they are asked for the share of one batch.
-PER_BATCH_DELAY_MODELS = ("vectorLSElmDelay", "vectorCompressDelay")
+PER_BATCH_DELAY_MODELS = ("vectorLSElmDelay", "vectorLSUnitDelay", "vectorCompressDelay")
 
 # ---------------------------------------------------------------------------
 # Input patterns
