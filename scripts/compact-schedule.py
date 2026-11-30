@@ -7,27 +7,36 @@ from instrgroups import group_mapping
 batch_model_name = "perfModel->vectorBatchHandModel"
 
 group_batch_fun_mapping = {
-    "V_vmv_v_i": "getLmul()",
+    "V_vmv_v_xi": "getLmul()",
     "V_vmv_regs": "getNfSimm5()",
     "V_vmv_s_x": "one()",
     "V_vmv_x_s": "one()",
     "V_Load": "getLoadStoreEmul()",
+    "V_Load_Stride": "getLoadStoreEmul()",
+    # Whole-register loads ignore vtype: always NF registers
     "V_Load_Registers": "getNf()",
+    "V_Load_Seg": "getLoadStoreEmulNf()",
+    "V_Load_Index": "getLoadStoreEmul()",
     "V_Store": "getLoadStoreEmul()",
+    "V_Store_Stride": "getLoadStoreEmul()",
     "V_Store_Registers": "getNf()",
+    "V_Store_Seg": "getLoadStoreEmulNf()",
+    "V_Store_Index": "getLoadStoreEmul()",
     "V_Div_vv": "getLmul()",
     "V_Div_vx": "getLmul()",
     "V_Ext": "getLmul()",
     "V_REDSUM": "getLmul()",
     "V_REDMINMAX": "getLmul()",
     "V_ALU_vv": "getLmul()",
+    "V_ALU_m": "one()",
     "V_MUL_vv": "getLmul()",
     "V_ALU_Widening_vv": "getLmul() * 2",
     "V_MUL_Widening_vv": "getLmul() * 2",
     "V_ALU_vx": "getLmul()",
     "V_MUL_vx": "getLmul()",
     "V_ALU_Widening_vx": "getLmul() * 2",
-    "V_MUL_Widening_vx": "getLmul() * 2",
+    "V_ALU_Narrowing_vx": "getLmul()",
+    "V_MUL_Widening_vx": "getLmul()",
     "V_ALU_vi": "getLmul()",
     "V_SLD": "getLmul()",
     "V_ELEM": "getLmul()",
@@ -176,6 +185,17 @@ def found_extraction_fun(
     return False
 
 
+def hack_disp_dependency(line: str) -> str:
+    if "n_V_DISP_stg =" in line:
+        if "V1" in line:
+            line = line.replace(
+                "n_Dispatcher", "n_Dispatcher, perfModel->V1_Pack_stg + 2"
+            )
+        else:
+            line = line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V2_Pack_stg")
+    return line
+
+
 def main():
 
     extraction_mapping: dict = {
@@ -208,8 +228,8 @@ def main():
             batch_calc_stack = []
             fun_copy = True
             inline = False
-            vlevel = 0
-            level = 0
+            result_paren_level = 0
+            group_cparen_level = 0
             current_grp = ""
             for i, line in enumerate(orig_cpp):
 
@@ -239,26 +259,19 @@ def main():
                     # Insert call in vector scheduling function
                     result_cpp.write(f"\t{current_grp}(perfModel_);\n")
                     fun_copy = False
-                    vlevel = 1
+                    result_paren_level = 1
 
-                vlevel += line.count("(")
-                vlevel -= line.count(")")
+                result_paren_level += line.count("(")
+                result_paren_level -= line.count(")")
 
-                if vlevel <= 0:
+                if result_paren_level <= 0:
                     if not fun_copy and not "}" in line and line.strip():
                         result_cpp.write("}")
                     fun_copy = True
 
                 # To not break the script, add dependency to V*_Pack_stage to DISP
-                if "n_V_DISP_stg =" in line:
-                    if "V1" in line:
-                        line = line.replace(
-                            "n_Dispatcher", "n_Dispatcher, perfModel->V1_Pack_stg + 2"
-                        )
-                    else:
-                        line = line.replace(
-                            "n_Dispatcher", "n_Dispatcher, perfModel->V2_Pack_stg"
-                        )
+                line = hack_disp_dependency(line)
+
                 if fun_copy:
                     result_cpp.write(line)
 
@@ -270,12 +283,13 @@ def main():
                 else:
                     if not printout:
                         if "// Enter" in line:
-                            level = 1
+                            group_cparen_level = 1
                             printout = True
                     else:
-                        level += line.count("{")
-                        level -= line.count("}")
-                        if level <= 0:
+                        group_cparen_level += line.count("{")
+                        group_cparen_level -= line.count("}")
+                        if group_cparen_level <= 0:
+                            # End extraction
                             active_extraction = False
                             printout = False
                             group_cpp.write("}\n\n")
