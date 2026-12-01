@@ -73,8 +73,8 @@ BATCH_COUNT = {
     "V_ALU_vx": "getLmul()",
     "V_MUL_vx": "getLmul()",
     "V_ALU_Widening_vx": "getLmul() * 2",
-    "V_ALU_Narrowing_vx": "getLmul()",
-    "V_MUL_Widening_vx": "getLmul()",
+    "V_ALU_Narrowing_vx": "getLmul() * 2",
+    "V_MUL_Widening_vx": "getLmul() * 2",
     "V_ALU_vi": "getLmul()",
     "V_SLD_Up": "getLmul()",
     "V_SLD_Down": "getLmul()",
@@ -102,16 +102,56 @@ _INDEXED_GETTERS = {
     # simply depend on index register i.
     "getVs2()": "getIndexVs2(batch_i)",
 }
+# Widening: 2 * LMUL batches (one per destination register), source register
+# i / 2 is read by batches i and i + 1 (RTL: one read every second batch).
+_WIDENING_GETTERS = {
+    "getVs1()": "getVs1(batch_i / 2)",
+    "getVs2()": "getVs2(batch_i / 2)",
+}
 GROUP_BATCH_GETTERS = {
+    "V_ALU_Widening_vv": _WIDENING_GETTERS,
+    "V_ALU_Widening_vx": _WIDENING_GETTERS,
+    "V_MUL_Widening_vv": _WIDENING_GETTERS,
+    "V_MUL_Widening_vx": _WIDENING_GETTERS,
     "V_Load_Index": _INDEXED_GETTERS,
     "V_Load_Index_Seg": _INDEXED_GETTERS,
     "V_Store_Index": _INDEXED_GETTERS,
     "V_Store_Index_Seg": _INDEXED_GETTERS,
 }
 
+# Narrowing: 2 * LMUL batches (one per wide source register, RTL reads them
+# one by one), destination register i / 2 is written after batch i + 1.
+NARROWING_GROUPS = ("V_ALU_Narrowing_vx",)
+
 # Models whose delay depends on data of the whole instruction; inside the batch
 # loop they are asked for the share of one batch.
-PER_BATCH_DELAY_MODELS = ("vectorLSElmDelay", "vectorLSUnitDelay", "vectorCompressDelay")
+PER_BATCH_DELAY_MODELS = (
+    "vectorLSElmDelay",
+    "vectorLSUnitDelay",
+    "vectorCompressDelay",
+    "vectorSldDownDelay",
+    "vectorRedDelay",
+)
+
+# Extra cycles after a result register of the pipeline becomes readable until
+# the dispatcher releases an instruction that writes the same register again
+# (WAW). Reads (RAW) are not delayed. Calibrated against the RTL (calib_chain,
+# calib_deplat): only V2 results are affected.
+WAW_EXTRA_DELAY = {"V2": 2}
+
+# V_DISP_stg is the time an instruction is ready to start unpacking. The RTL
+# dispatcher pops it from its (4-entry) queue this many cycles earlier, so its
+# queue slot (V_IQ_stg of the next instruction) frees up earlier, while
+# instructions are still dispatched in order. Measured in the RTL waveform
+# (calib_widening, calib_war): pop one cycle after the X-interface issue, the
+# scalar core retires the instruction one cycle after the pop.
+QUEUE_FREE_BEFORE_DISPATCH = 2
+
+# Every register write needs the single vector register write port, shared by
+# both pipelines (RTL: VPORT_WR_CNT = 1, the oldest instruction wins).
+SHARED_WRITE_PORT = True
+WRITE_PORT_CLAIM = "perfModel->vectorBatchHandModel.claimWritePort"
+SET_VD_RE = re.compile(r"vectorBatchHandModel\.setVd\(batch_i,\s*(n_\w+)")
 
 # ---------------------------------------------------------------------------
 # Input patterns
@@ -130,6 +170,11 @@ UNPACK_CALC_RE = re.compile(r"^\s*(n_(V[12])_Unpack_\w+)\s*=\s*[^+]*\+\s*(.*);\s
 OPERAND_REQ_USE_RE = re.compile(r"(n_uA_V[12]_Unpack_Req_Vs[123])(?=\s*,)")
 # Dispatch stage of the vector pipelines
 DISP_STAGE = "n_V_DISP_stg ="
+V_ID_STAGE = "n_V_ID_stg ="
+V_IQ_STAGE = "n_V_IQ_stg ="
+PREV_DISPATCH = "perfModel->V_DISP_stg"
+# Time the instruction leaves the scalar ID stage (offload to the vector unit)
+SCALAR_ID_LEAVE = "std::max(n_ID_stg + 1, perfModel->vectorBatchHandModel.getWbFreeSignal()) - 1"
 
 DEF_FUNCTION_MARKER = "static SchedulingFunction *schedulingFunction__def"
 GROUP_BODY_START = "// Enter"
@@ -148,17 +193,43 @@ def zvl(vlen: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-def add_dispatch_pack_dependency(line: str) -> str:
-    """Make the vector dispatch stage wait for the pack stage of its pipeline.
+def add_cross_pipeline_dependencies(line: str) -> str:
+    """Add dependencies the generated description cannot express.
 
-    The generated description has no such dependency; the V1 pipeline (LSU)
-    additionally needs two cycles between pack and the next dispatch.
+    * Vector decode: the vector unit only receives an instruction when the
+      scalar core offloads it as it leaves ID (X-interface). That is after its
+      scalar ID stage, and not before a preceding vector instruction that
+      blocks the scalar pipeline (WbFreeSignal) has completed: the in-order
+      scalar pipeline keeps the instruction in ID until then.
+    * Vector dispatch: the V1 pipeline (LSU) accepts the next instruction two
+      cycles after the pack stage of the previous one; the V2 pipeline accepts
+      it three cycles after the previous one has finished unpacking (its unit
+      and pack stages overlap with the next instruction). Calibrated against
+      the RTL (calib_widening).
+    * Dispatch queue: an instruction takes the queue slot of its predecessor
+      QUEUE_FREE_BEFORE_DISPATCH cycles before that one reaches V_DISP_stg
+      (the RTL pops it earlier); dispatch itself stays in order.
     """
+    if line.startswith(V_IQ_STAGE):
+        if f"{PREV_DISPATCH}}})" not in line:
+            raise CompactionError(f"unexpected vector queue stage: {line.strip()}")
+        return line.replace(
+            f"{PREV_DISPATCH}}})",
+            f"std::max<uint64_t>({PREV_DISPATCH}, {QUEUE_FREE_BEFORE_DISPATCH})"
+            f" - {QUEUE_FREE_BEFORE_DISPATCH}}})",
+        )
+    if line.startswith(V_ID_STAGE):
+        if "std::max({n_V_ID_Decoder," in line:
+            return line.replace("std::max({n_V_ID_Decoder,", f"std::max({{n_V_ID_Decoder, {SCALAR_ID_LEAVE},")
+        if line.strip() == f"{V_ID_STAGE} n_V_ID_Decoder;":
+            return f"{V_ID_STAGE} std::max({{n_V_ID_Decoder, {SCALAR_ID_LEAVE}}});\n"
+        raise CompactionError(f"unexpected vector decode stage: {line.strip()}")
     if DISP_STAGE not in line:
         return line
+    line = line.replace("n_Dispatcher", f"n_Dispatcher, {PREV_DISPATCH} + 1")
     if "V1" in line:
         return line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V1_Pack_stg + 2")
-    return line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V2_Pack_stg")
+    return line.replace("n_Dispatcher", "n_Dispatcher, perfModel->V2_Unpack_stg + 3")
 
 
 def to_batch_line(line: str, group: str) -> str:
@@ -173,6 +244,24 @@ def to_batch_line(line: str, group: str) -> str:
             f"perfModel->{pipe}_Subpipe,",
             f"(batch_i == 0) * (perfModel->{pipe}_Subpipe + 1),",
         )
+    for pipe, delay in WAW_EXTRA_DELAY.items():
+        line = line.replace(
+            f"setVd(batch_i,n_{pipe}_Pack)", f"setVd(batch_i,n_{pipe}_Pack, {delay})"
+        )
+    # Every register write of a batch needs the (single) vector register
+    # write port, shared by both pipelines (RTL: VPORT_WR_CNT = 1, the oldest
+    # instruction wins). Instructions are scheduled in program order, so
+    # claiming the first free cycle gives the older instruction priority.
+    written = SET_VD_RE.search(line)
+    if written and group in NARROWING_GROUPS:
+        # Only every second batch completes a destination register
+        line = "if (batch_i % 2) " + line.replace("setVd(batch_i,", "setVd(batch_i / 2,")
+    if written and SHARED_WRITE_PORT:
+        var = written.group(1)
+        claim = f"{var} = {WRITE_PORT_CLAIM}({var});\n"
+        if group in NARROWING_GROUPS:
+            claim = "if (batch_i % 2) " + claim
+        line = claim + line
     return line
 
 
@@ -415,7 +504,7 @@ def compact_variant(sched_cpp: str, vlen: int) -> dict[str, str]:
         if insn in insn_to_group:
             group = insn_to_group[insn]
 
-        line = add_dispatch_pack_dependency(line)
+        line = add_cross_pipeline_dependencies(line)
         result.feed(line, group)
         extractor.feed(line, insn)
 
