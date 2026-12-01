@@ -172,6 +172,7 @@ def analyze_traces(
 
         n_instrs = sum_diff = 0
         n_desync, first_desync = 0, None
+        pc_offset = addresses["v_start"] - addresses["e_start"]
         cycles_v = cycles_v_start
         vstats = VectorStats()
         while (timing := next_timing(etiss_timing)) is not None:
@@ -187,9 +188,12 @@ def analyze_traces(
 
             cycles_v = cyc_v
             n_instrs += 1
-            if asm_e != asm_v:
-                # Different instruction streams: the per-instruction deltas from
-                # here on compare different instructions (functional mismatch).
+            # Different PCs = different instruction streams: the per-instruction
+            # deltas from here on compare different instructions (functional
+            # mismatch). Encodings may legitimately differ: the ETISS and RTL
+            # ELFs are linked separately, so data addresses (immediates) differ.
+            # The RTL testbench ignores bit 31, so code runs at both aliases.
+            if (pc_v - pc_offset) & 0x7FFFFFFF != pc_e & 0x7FFFFFFF:
                 n_desync += 1
                 if first_desync is None:
                     first_desync = (n_instrs, pc_e, asm_e, pc_v, asm_v)
