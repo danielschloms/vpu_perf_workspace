@@ -98,7 +98,7 @@ class VectorStats:
     def lines(self, n_instrs: int, total_asd: int) -> list[str]:
         """Human-readable summary: one total line plus one line per unit."""
         if not self.count:
-            return ["Vector instrs 0"]
+            return [f"Vector instrs 0 (0.0% of {n_instrs}) | vector ASD 0 of {total_asd}"]
         pct = 100 * self.count / n_instrs if n_instrs else 0.0
         out = [
             f"Vector instrs {self.count} ({pct:.1f}% of {n_instrs}) | "
