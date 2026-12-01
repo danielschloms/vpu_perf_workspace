@@ -24,7 +24,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Using C and C++ 11
 set(CMAKE_C_STANDARD 14)
-set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD 23)
 
 option(TRACE "Enable minimal VCD trace outputs" OFF)
 option(TRACE_FULL "Enable FULL VCD trace outputs" OFF) #TODO: prevent this option from being cached, force user to always manually enable it
@@ -208,7 +208,6 @@ add_executable(verilated_model)
 set(TB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/verilator)
 target_sources(verilated_model PUBLIC
     ${TB_DIR}/common/verilator_main.cpp
-    ${TB_DIR}/common/tb_memory.cpp
     ${TB_DIR}/${SCALAR_CORE}/tb_core_${SCALAR_CORE}.cpp)
 target_include_directories(verilated_model PRIVATE ${TB_DIR}/common)
 
@@ -240,7 +239,7 @@ if(${SCALAR_CORE} STREQUAL "cv32e40x")
         ${RISCV_ZVE32X}
         ${RISCV_ZVE32F}
         ${RISCV_ZVFH}
-        -CFLAGS "-std=gnu++14 -O2")
+        -CFLAGS "-std=gnu++23 -O2")
 
 elseif(${SCALAR_CORE} STREQUAL "cv32a60x") #TODO: Verify/Test support for floating point vector systems with this core.  Currently, only Zve32x tested.
     verilate(verilated_model SOURCES ${DESIGN_SRC_OBI} ${CV32A60X_SOURCE} ${VICUNA_SRCS} ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/vproc_top.sv
@@ -272,7 +271,7 @@ elseif(${SCALAR_CORE} STREQUAL "cv32a60x") #TODO: Verify/Test support for floati
         ${RISCV_ZVE32F}
         ${RISCV_ZVFH}
         ${COMMIT_AND_ISSUE}
-        -CFLAGS "-std=gnu++14 -O2")
+        -CFLAGS "-std=gnu++23 -O2")
 
 
 
