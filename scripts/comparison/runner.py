@@ -1,59 +1,24 @@
 #!/usr/bin/env python3
-"""
-v3-run.py
-=========
+"""ETISS vs Verilator RTL comparison, one target at a time, with traces in tmpfs.
 
-Per-target, disk-free comparison of ETISS and the Verilator RTL simulator,
-running the simulators *directly* (no ctest).
+For each (target, HW config):
+  1. run ETISS (perf estimator + assembly trace into tmpfs),
+  2. run the Verilator model, only if its itrace does not exist yet
+     (or with --rerun-verilator); the RTL is deterministic, so the trace is
+     reused across model iterations,
+  3. compare per instruction (fastcomparison) and print CPI error, ASD and the
+     vector instruction statistics per unit.
 
-Why v3 / what it changes
-------------------------
-* Runs each simulator once per (target, HW config) and compares immediately,
-  then moves on to the next target. No full test matrix, no ctest orchestration.
-* All instruction traces are redirected into a tmpfs (RAM) filesystem at
-  runtime, so hundreds of GB of trace data is never written to the SSD.
-* Simulator source/binary is untouched. We only:
-    - generate a temporary ETISS dyn.ini that points the perf-estimator and
-      trace-printer plugins at a tmpfs directory, and
-    - pass `--itrace <tmpfs>/...` to verilator so its instruction trace lands
-      in tmpfs.
+Traces go to --trace-root (default /mnt/traces_ram), which must be a tmpfs
+(see setup-runner.sh):
+    <root>/etiss/<t>_etiss/            raw ETISS output
+    <root>/verilator/<t>_Verilator_trace.txt
+    <root>/match/<t>_<vlen>x<vlane>_match.txt
 
-The comparator (`fastcomparison.compare_fast`) is reused unchanged.
-
-====================================
-PREREQUISITE: a tmpfs mount
-====================================
-Create and mount a RAM-backed filesystem sized for your largest trace, then
-pass its path via `--trace-root` (default /mnt/traces_ram):
-
-    sudo mkdir -p /mnt/traces_ram
-    sudo mount -t tmpfs -o size=64G tmpfs /mnt/traces_ram
-
-To make it permanent:
-    echo "/mnt/traces_ram tmpfs defaults,size=64G 0 0" | sudo tee -a /etc/fstab
-
-v3-run.py verifies (best-effort) that the trace root is actually tmpfs and
-aborts with a warning if it looks like it lives on a real filesystem.
-
-====================================
-USAGE
-====================================
-    python3 v3-run.py                       # all targets @ 128/32
-    python3 v3-run.py -t aha-mont64 -t edn  # specific targets
-    python3 v3-run.py --hw-config 128,32 --hw-config 256,64
-    python3 v3-run.py --dry-run             # print commands, don't run
-    python3 v3-run.py --keep-traces         # don't rm tmpfs traces
-
-Notable ASSUMPTIONS (verify once against your build layout):
-  * a perf-enabled build already exists under
-        <repo>/build_programs/build/<arch>_zvl<vlen>b/benchmark_sources/<suite>/
-    producing the ELF / .vmem / *_dump.txt / prog_*.txt artifacts.
-  * ETISS binary:
-        <repo>/toolchain/etiss_base/etiss_perfsim/etiss-perf-sim/etiss/build/bin/bare_etiss_processor
-  * Verilator model:
-        <repo>/processor_models/verilator/build/verilated_model
-  * framework ETISS base ini:
-        <repo>/benchmark_sources/framework/etiss/ini/etiss.ini
+Usage:
+    python3 runner.py                                  # all Embench targets
+    python3 runner.py --suite simple-patterns -t crit_toy --no-build --keep-traces
+    python3 runner.py --hw-config 128,32 --dry-run
 """
 
 import argparse
@@ -63,51 +28,34 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 
 import fastcomparison
 import paths
 from util import check_path, error, info, success, warn
 
 # --------------------------------------------------------------------------
-# Configuration (defaults; override via CLI)
+# Configuration
 # --------------------------------------------------------------------------
-ARCH = "rv32im_zve32x"
-BENCHMARK_SUITE = "embench_iot"
-
-# The Verilator model is built per scalar core in this repo; the comparison
-# uses one core (the one the programs were built against / the default).
 SCALAR_CORE = os.environ.get("SCALAR_CORE", "cv32e40x")
 
-# Map the logical suite name to the actual build subdirectory under
-# <repo>/programs/build/src/.
+# Logical suite name -> build subdirectory under <repo>/programs/build/src/.
 SUITE_DIR_NAMES = {
     "embench_iot": "embench-iot",
     "mlperftiny": "tiny",
     "simple-patterns": "simple-patterns",
 }
 
-# (VLEN, VLANE_WIDTH). For now only 128/32 is exercised.
-DEFAULT_HW_CONFIGS = [(128, 32)]
+DEFAULT_HW_CONFIGS = [(128, 32)]  # (VLEN, VLANE_WIDTH)
 
-# Memory model parameters passed as positional args to the Verilator model.
-# These are usually baked at build time; edited below if your build differs.
-VERILATOR_MEM_PORTS = 1
-VERILATOR_MEM_W = 32
-VERILATOR_MEM_SZ = 4194304
-VERILATOR_MEM_LATENCY = 1
-VERILATOR_EXTRA_CYCLES = 1
-
-VERILATOR_INSTR_TRACE_ARG = "--itrace"
 ETISS_TRACE_ROTATE_BYTES = 0x10000
 
-# The cv32a60x Verilator model records committed PCs on the physical address
-# bus, whose DRAM base is 0x80000000. The objdump/ELF addresses (used by
-# read_addresses) are logical, so the model's --itrace PCs are `logical +
-# VERILATOR_ADDR_OFFSET`. Override if the model base changes.
+# The cv32a60x model records physical PCs (DRAM base 0x80000000); objdump
+# addresses are logical. Verilator itrace PC = logical + this offset.
 VERILATOR_ADDR_OFFSET = int(os.environ.get("VERILATOR_ADDR_OFFSET", "0x80000000"), 0)
 
-# EMBENCH IOT baselines (target names refer to the benchmark, NOT the
-# simulator-specific suffix). Override with --target.
+MAX_TRACE_LINES_DIAG = 20  # raw trace lines shown on a parse failure
+
 EMBENCH_IOT_TESTS = [
     "aha-mont64",
     "edn",
@@ -130,11 +78,9 @@ EMBENCH_IOT_TESTS = [
     "nettle-aes",
 ]
 
-# Simple vector functional-unit patterns (pure-ASM). Target names refer to the
-# pattern, NOT the simulator-specific suffix. Override with --target.
-# NOTE: load_div_vv_store / load_div_vx_store are EXCLUDED: the Verilator RTL
-# model deadlocks on vdiv.vv (only works if run individually, and even then
-# the RTL-side stalls), so they cannot be calibrated against Verilator.
+# Pure-ASM vector patterns. load_div_vv_store / load_div_vx_store are excluded:
+# the RTL deadlocks on vdiv.vv.
+# NOTE: scripts/calib/regress.py parses this list textually; keep the format.
 SIMPLE_PATTERNS_TESTS = [
     "crit_toy",
     "load_alu_vv_store",
@@ -162,86 +108,83 @@ SIMPLE_PATTERNS_TESTS = [
 ]
 
 
-def default_suite_tests() -> list[str]:
-    """Default target list for the currently-selected suite."""
-    if BENCHMARK_SUITE == "simple-patterns":
-        return SIMPLE_PATTERNS_TESTS
-    return EMBENCH_IOT_TESTS
+@dataclass
+class Config:
+    arch: str = "rv32im_zve32x"
+    suite: str = "embench_iot"
+    trace_root: pathlib.Path = pathlib.Path("/mnt/traces_ram")
+    keep_traces: bool = False
+    dry_run: bool = False
+    rerun_verilator: bool = False
+    mem_ports: int = 1
+    mem_w: int = 32
+    mem_sz: int = 4194304
+    mem_latency: int = 1
+    extra_cycles: int = 1
 
+    @property
+    def suite_dir(self) -> pathlib.Path:
+        return paths.TEST_BUILD_BASE_DIR / "src" / SUITE_DIR_NAMES.get(self.suite, self.suite)
 
-MAX_TRACE_LINES_DIAG = 20  # extra debug lines shown on mismatch
-
-
-def hw_config_strs(configs):
-    return [f"{vlen}x{vlane}" for vlen, vlane in configs]
+    @property
+    def default_targets(self) -> list[str]:
+        return SIMPLE_PATTERNS_TESTS if self.suite == "simple-patterns" else EMBENCH_IOT_TESTS
 
 
 # --------------------------------------------------------------------------
-# Paths derived from the project layout
+# Paths
 # --------------------------------------------------------------------------
 def etiss_binary() -> pathlib.Path:
     return paths.PERFSIM_PRJ_SRC / "etiss-perf-sim/etiss/build/bin/bare_etiss_processor"
 
 
 def etiss_base_ini() -> pathlib.Path:
-    # This repo's ETISS framework ini.
     return paths.PROJECT_ROOT_DIR / "programs/runtime/etiss/ini/etiss.ini"
 
 
-def verilator_binary(vlen: int = 128, vlane: int = 32) -> pathlib.Path:
-    # Model path: <rtl>/build/<core>/<arch>_zvl<vlen>_vl<vlane>/verilated_model
-    model = (
-        paths.VERILATOR_PRJ_SRC
-        / "build"
-        / SCALAR_CORE
-        / f"{ARCH}_zvl{vlen}_vl{vlane}"
-        / "verilated_model"
-    )
+def verilator_binary(arch: str, vlen: int, vlane: int) -> pathlib.Path:
+    """<rtl>/build/<core>/<arch>_zvl<vlen>_vl<vlane>/verilated_model (glob fallback)."""
+    core_dir = paths.VERILATOR_PRJ_SRC / "build" / SCALAR_CORE
+    model = core_dir / f"{arch}_zvl{vlen}_vl{vlane}" / "verilated_model"
     if not model.exists():
-        # Fall back to a glob in case the core sub-dir name differs slightly.
-        cands = list((paths.VERILATOR_PRJ_SRC / "build" / SCALAR_CORE).glob(f"*zvl{vlen}_vl{vlane}*/verilated_model"))
+        cands = list(core_dir.glob(f"*zvl{vlen}_vl{vlane}*/verilated_model"))
         if cands:
             model = cands[0]
     return model
 
 
-def suite_dir(arch: str, vlen: int) -> pathlib.Path:
-    # This repo nests built benchmarks under <repo>/programs/build/src/<suite>/.
-    return paths.TEST_BUILD_BASE_DIR / "src" / SUITE_DIR_NAMES.get(BENCHMARK_SUITE, BENCHMARK_SUITE)
+@dataclass
+class TargetFiles:
+    etiss_elf: pathlib.Path
+    etiss_dump: pathlib.Path
+    verilator_dump: pathlib.Path
+    verilator_prog: pathlib.Path
+    etiss_dir: pathlib.Path
+    verilator_trace: pathlib.Path
+    match: pathlib.Path
 
-
-def target_paths(arch: str, vlen: int, target: str) -> dict:
-    """Locate the build artefacts for one target."""
-    d = suite_dir(arch, vlen)
-
-    etiss_name = f"{target}_etiss"
-    verilator_name = f"{target}_verilator"
-
-    paths_map = {
-        # ETISS ELF has no `.elf` suffix in this repo.
-        "etiss_elf": d / etiss_name,
-        "etiss_dump": d / f"{etiss_name}_dump.txt",
-        "verilator_dump": d / f"{verilator_name}_dump.txt",
-        "verilator_prog": d / f"prog_{verilator_name}.txt",
-        # where the verilator model writes its instruction trace (tmpfs)
-        "verilator_trace": None,  # filled later when trace root known
-    }
-    return paths_map
+    @classmethod
+    def of(cls, cfg: Config, target: str, vlen: int, vlane: int) -> "TargetFiles":
+        d, root = cfg.suite_dir, cfg.trace_root
+        return cls(
+            etiss_elf=d / f"{target}_etiss",  # no .elf suffix in this repo
+            etiss_dump=d / f"{target}_etiss_dump.txt",
+            verilator_dump=d / f"{target}_verilator_dump.txt",
+            verilator_prog=d / f"prog_{target}_verilator.txt",
+            etiss_dir=root / "etiss" / f"{target}_etiss",
+            verilator_trace=root / "verilator" / f"{target}_Verilator_trace.txt",
+            match=root / "match" / f"{target}_{vlen}x{vlane}_match.txt",
+        )
 
 
 # --------------------------------------------------------------------------
 # tmpfs
 # --------------------------------------------------------------------------
 def fs_type(path: pathlib.Path) -> str:
-    """Best-effort filesystem type of a mount point (e.g. 'tmpfs')."""
     try:
-        out = subprocess.run(
-            ["stat", "-f", "-c", "%T", str(path)],
-            capture_output=True,
-            text=True,
-            check=True,
+        return subprocess.run(
+            ["stat", "-f", "-c", "%T", str(path)], capture_output=True, text=True, check=True
         ).stdout.strip()
-        return out
     except Exception:
         return "?"
 
@@ -252,16 +195,14 @@ def ensure_trace_root(trace_root: pathlib.Path) -> None:
     except OSError as exc:
         error("ensure_trace_root", f"Cannot create {trace_root}: {exc}")
         sys.exit(1)
-
     ftype = fs_type(trace_root)
     if ftype != "tmpfs":
         warn(
             "ensure_trace_root",
-            f"{trace_root} is on a '{ftype}' filesystem, NOT tmpfs. "
-            "Traces would hit the disk! Run the setup script to create a tmpfs: "
-            f"{pathlib.Path(__file__).with_name('v3-setup.sh').name}",
+            f"{trace_root} is on a '{ftype}' filesystem, NOT tmpfs; traces would hit "
+            f"the disk. Create the tmpfs with {pathlib.Path(__file__).with_name('setup-runner.sh')}",
         )
-        raise SystemExit(1)
+        sys.exit(1)
     info("ensure_trace_root", f"Trace root is tmpfs: {trace_root}")
 
 
@@ -270,17 +211,12 @@ def natural_key(name: str):
 
 
 # --------------------------------------------------------------------------
-# ETISS runtime dyn.ini + invocation
+# Simulator commands
 # --------------------------------------------------------------------------
-def write_etiss_dyn_ini(
-    trace_dir: pathlib.Path, vlen: int, target: str
-) -> pathlib.Path:
-    """Generate a temp ETISS dyn.ini pointing trace output at tmpfs."""
+def write_etiss_dyn_ini(trace_dir: pathlib.Path, vlen: int, target: str) -> pathlib.Path:
+    """Temporary dyn.ini that points the perf-estimator and trace printer at tmpfs."""
     trace_dir.mkdir(parents=True, exist_ok=True)
     ini = trace_dir / f"dyn_{target}_zvl{vlen}.ini"
-    # Mirrors benchmark_sources/framework/etiss/ini/dyn.ini.in
-    # (TRACE_NAME uses the *_etiss target so combined name is stable).
-    trace_name = f"{target}_etiss_trace"
     ini.write_text(
         "[Plugin PerformanceEstimatorPlugin]\n"
         f"plugin.perfEst.uArch=Vicuna_zvl{vlen}b\n"
@@ -290,7 +226,7 @@ def write_etiss_dyn_ini(
         "[Plugin TracePrinterPlugin]\n"
         "plugin.tracePrinter.trace=AssemblyTrace\n"
         "plugin.tracePrinter.stream.toFile=1\n"
-        f"plugin.tracePrinter.stream.fileName={trace_name}\n"
+        f"plugin.tracePrinter.stream.fileName={target}_etiss_trace\n"
         f"plugin.tracePrinter.stream.rotateSize={ETISS_TRACE_ROTATE_BYTES:#x}\n"
         f"plugin.tracePrinter.stream.outDir={trace_dir}\n",
         encoding="utf-8",
@@ -298,417 +234,256 @@ def write_etiss_dyn_ini(
     return ini
 
 
-def build_etiss_cmd(
-    paths_map: dict, vlen: int, trace_dir: pathlib.Path, target: str
-) -> list[str]:
-    dyn_ini = write_etiss_dyn_ini(trace_dir, vlen, target)
-    cmd = [
+def etiss_cmd(f: TargetFiles, target: str, vlen: int) -> list[str]:
+    return [
         str(etiss_binary()),
         f"-i{etiss_base_ini()}",
-        f"-i{dyn_ini}",
-        f"--vp.elf_file={paths_map['etiss_elf']}",
+        f"-i{write_etiss_dyn_ini(f.etiss_dir, vlen, target)}",
+        f"--vp.elf_file={f.etiss_elf}",
         f"--arch.cpu=RV32IMACFDV_zvl{vlen}b",
     ]
-    return cmd
 
 
-def build_verilator_cmd(
-    paths_map: dict, verilator_trace: pathlib.Path, target: str, vlen: int, vlane: int
-) -> list[str]:
-    cmd = [
-        str(verilator_binary(vlen=vlen, vlane=vlane)),
-        str(paths_map["verilator_prog"]),
-        str(VERILATOR_MEM_PORTS),
-        str(VERILATOR_MEM_W),
-        str(VERILATOR_MEM_SZ),
-        str(VERILATOR_MEM_LATENCY),
-        str(VERILATOR_EXTRA_CYCLES),
+def verilator_cmd(cfg: Config, f: TargetFiles, target: str, vlen: int, vlane: int) -> list[str]:
+    return [
+        str(verilator_binary(cfg.arch, vlen, vlane)),
+        str(f.verilator_prog),
+        str(cfg.mem_ports),
+        str(cfg.mem_w),
+        str(cfg.mem_sz),
+        str(cfg.mem_latency),
+        str(cfg.extra_cycles),
         f"{target}_verilator",  # TEST_NAME
         str(vlen),  # VREG_W
         "0",  # NUM_TEST_CASES
-        VERILATOR_INSTR_TRACE_ARG,
-        str(verilator_trace),
+        "--itrace",
+        str(f.verilator_trace),
     ]
-    return cmd
 
 
-# --------------------------------------------------------------------------
-# Run both simulators for one (target, hw-config)
-# --------------------------------------------------------------------------
-def run_simulators(cmds: dict, cwd: pathlib.Path | None = None) -> bool:
-    """Run every (name -> (cmd, extra_env)) command; True if all succeed."""
-    failed = []
-    for name, (cmd, extra_env) in cmds.items():
-        info(f"run {name}", " ".join(str(c) for c in cmd))
-        env = os.environ.copy()
-        env.update(extra_env)
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                env=env,
-                cwd=str(cwd) if cwd else None,
-                timeout=None,
-            )
-            if proc.returncode != 0:
-                error(f"run {name}", f"exited {proc.returncode}")
-                if proc.stderr:
-                    error(f"run {name}", proc.stderr.strip().splitlines()[-1])
-                failed.append(name)
-        except FileNotFoundError as exc:
-            error(f"run {name}", f"binary not found: {exc}")
-            error(f"run {name}", str(cmd[0]))
-            failed.append(name)
-    if failed:
-        error("run_simulators", f"failed: {', '.join(failed)}")
+def run_simulator(name: str, cmd: list[str], cwd: pathlib.Path, extra_env: dict | None = None) -> bool:
+    info(f"run {name}", " ".join(cmd))
+    env = {**os.environ, **(extra_env or {})}
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=str(cwd))
+    except FileNotFoundError as exc:
+        error(f"run {name}", f"binary not found: {exc}")
+        return False
+    if proc.returncode != 0:
+        error(f"run {name}", f"exited {proc.returncode}")
+        if proc.stderr.strip():
+            error(f"run {name}", proc.stderr.strip().splitlines()[-1])
         return False
     return True
 
 
-def combine_etiss_traces(
-    trace_dir: pathlib.Path, target: str, root: pathlib.Path
-) -> tuple:
-    """Assemble the combined ETISS timing.csv and asm trace.txt in tmpfs."""
-    # Timing: the perf-estimator's cycle CSV.
-    timing_files = sorted(
-        trace_dir.glob("Vicuna*_timing_*"), key=lambda p: natural_key(p.name)
-    )
-    # ASM: the AssemblyTrace (.txt). The perf-estimator also writes a separate
-    # `Vicuna*_trace_*.csv` (pipe-delimited) which parse_etiss_line does NOT
-    # consume, so restrict the glob to the assembly trace name we configured.
-    asm_files = sorted(
-        trace_dir.glob(f"{target}_etiss_trace*.txt"),
-        key=lambda p: natural_key(p.name),
-    )
+def combine_etiss_traces(trace_dir: pathlib.Path, target: str, root: pathlib.Path) -> tuple:
+    """Concatenate the rotated ETISS timing CSVs and assembly traces."""
+    timing_files = sorted(trace_dir.glob("Vicuna*_timing_*"), key=lambda p: natural_key(p.name))
+    # Only the AssemblyTrace; the perf-estimator's Vicuna*_trace_*.csv is not parsed.
+    asm_files = sorted(trace_dir.glob(f"{target}_etiss_trace*.txt"), key=lambda p: natural_key(p.name))
 
     timing_out = root / f"{target}_etiss_timing.csv"
     trace_out = root / f"{target}_etiss_trace.txt"
-
-    with timing_out.open("w", encoding="utf-8") as tf:
+    with timing_out.open("w", encoding="utf-8") as out:
         for f in timing_files:
-            tf.write(f.read_text(encoding="utf-8"))
-    with trace_out.open("w", encoding="utf-8") as a_out:
+            out.write(f.read_text(encoding="utf-8"))
+    with trace_out.open("w", encoding="utf-8") as out:
         for f in asm_files:
             for line in f.read_text(encoding="utf-8").splitlines():
-                if line.startswith("0x"):  # matches `sed -i '/^0x/!d'`
-                    a_out.write(line + "\n")
-    info(
-        "combine_etiss_traces",
-        f"timing files={len(timing_files)} asm files={len(asm_files)}",
-    )
+                if line.startswith("0x"):
+                    out.write(line + "\n")
+    info("combine_etiss_traces", f"timing files={len(timing_files)} asm files={len(asm_files)}")
     return timing_out, trace_out
 
 
 # --------------------------------------------------------------------------
-# One full target comparison
+# One target
 # --------------------------------------------------------------------------
-def compare_target(
-    target: str,
-    vlen: int,
-    vlane: int,
-    trace_root: pathlib.Path,
-    keep_traces: bool,
-    dry_run: bool,
-    match_dir: pathlib.Path,
-) -> bool:
+def compare_target(cfg: Config, target: str, vlen: int, vlane: int) -> bool:
     fname = f"compare {target}@{vlen}x{vlane}"
-    p = target_paths(ARCH, vlen, target)
+    f = TargetFiles.of(cfg, target, vlen, vlane)
+    e_cmd = etiss_cmd(f, target, vlen)
+    v_cmd = verilator_cmd(cfg, f, target, vlen, vlane)
+    run_verilator = cfg.rerun_verilator or not f.verilator_trace.exists()
 
-    # tmpfs locations unique to this target
-    etiss_dir = trace_root / "etiss" / f"{target}_etiss"
-    verilator_trace = trace_root / "verilator" / f"{target}_Verilator_trace.txt"
-    # The verilator model opens its `--itrace` ofstream directly; the parent
-    # directory must already exist or it silently produces no file.
-    verilator_trace.parent.mkdir(parents=True, exist_ok=True)
-
-    etiss_cmd = build_etiss_cmd(p, vlen, etiss_dir, target)
-    verilator_cmd = build_verilator_cmd(p, verilator_trace, target, vlen, vlane)
-
-    # Preview commands even without a build, so the invocation can be vetted.
-    if dry_run:
-        info(fname, "(dry-run) ETISS: " + " ".join(etiss_cmd))
-        info(fname, "(dry-run) VERILATOR: " + " ".join(verilator_cmd))
+    if cfg.dry_run:
+        info(fname, "(dry-run) ETISS: " + " ".join(e_cmd))
+        info(fname, f"(dry-run) VERILATOR{'' if run_verilator else ' (skipped, trace exists)'}: " + " ".join(v_cmd))
         return True
 
-    for key in ("etiss_dump", "verilator_dump", "verilator_prog"):
-        check_path(p[key])
-    check_path(etiss_binary())
-    check_path(verilator_binary(vlen=vlen, vlane=vlane))
-    match_dir.mkdir(parents=True, exist_ok=True)
-    match_file = match_dir / f"{target}_{vlen}x{vlane}_match.txt"
+    for p in (f.etiss_dump, f.verilator_dump, f.verilator_prog, etiss_binary()):
+        check_path(p)
+    if run_verilator:
+        check_path(verilator_binary(cfg.arch, vlen, vlane))
+    # The model opens --itrace directly; a missing parent dir means no trace.
+    f.verilator_trace.parent.mkdir(parents=True, exist_ok=True)
+    f.match.parent.mkdir(parents=True, exist_ok=True)
 
-    # Run both simulators from a scratch CWD. The cv32a60x Verilator model's RTL
-    # unconditionally $fopens `trace_hart_<id>.dasm` into the process CWD (see
-    # rtl/vicuna2/rtl/cv32a60x/core/cva6_pipeline.sv). Running from a scratch
-    # dir under the (tmpfs) trace root keeps that file out of the workspace.
-    run_cwd = trace_root / "run_cwd"
+    # Scratch CWD under tmpfs: the cv32a60x RTL $fopens trace_hart_<id>.dasm into the CWD.
+    run_cwd = cfg.trace_root / "run_cwd"
     run_cwd.mkdir(parents=True, exist_ok=True)
 
-    # ETISS expects VLEN/VLANE_WIDTH in its environment (as ctest set them).
-    cmds = {
-        "etiss": (etiss_cmd, {"VLEN": str(vlen), "VLANE_WIDTH": str(vlane)}),
-        "verilator": (verilator_cmd, {}),
-    }
-    ok = run_simulators(cmds, cwd=run_cwd)
+    ok = run_simulator("etiss", e_cmd, run_cwd, {"VLEN": str(vlen), "VLANE_WIDTH": str(vlane)})
+    if ok and run_verilator:
+        ok = run_simulator("verilator", v_cmd, run_cwd)
+    elif ok:
+        info(fname, f"reusing {f.verilator_trace}")
     if not ok:
+        shutil.rmtree(run_cwd, ignore_errors=True)
         return False
 
-    # Assemble combined ETISS timing + trace (fastcomparison reads these).
-    etiss_timing, etiss_trace = combine_etiss_traces(etiss_dir, target, trace_root)
+    etiss_timing, etiss_trace = combine_etiss_traces(f.etiss_dir, target, cfg.trace_root)
 
     info(fname, "Comparing...")
-    ok_run = False
+    result, ok = None, False
     try:
-        ret = fastcomparison.compare_fast(
-            p["etiss_dump"],
-            p["verilator_dump"],
+        result, ok = fastcomparison.compare_fast(
+            f.etiss_dump,
+            f.verilator_dump,
             etiss_timing,
             etiss_trace,
-            verilator_trace,
-            match_file,
+            f.verilator_trace,
+            f.match,
             verilator_addr_offset=VERILATOR_ADDR_OFFSET,
         )
-        # compare_fast returns (CmpResult, bool) on success, but a 6-tuple
-        # (0,0,0,0,0,False) when address matching fails; handle both.
-        result, ok_run = ret[0], ret[1]
-        if not isinstance(result, fastcomparison.CmpResult):
-            raise ValueError(f"comparison returned unexpected shape: {ret!r}")
     except fastcomparison.ParseException as exc:
         error(fname, f"Parse failure: {exc}")
-        ok_run = False
-        # Surface a few raw lines to help debug without dumping the trace.
-        for path in (etiss_timing, etiss_trace, verilator_trace):
+        for path in (etiss_timing, etiss_trace, f.verilator_trace):
             if path.exists():
                 with path.open(encoding="utf-8", errors="replace") as fh:
                     head = [next(fh, "").rstrip() for _ in range(MAX_TRACE_LINES_DIAG)]
                 error(fname, f"First lines of {path.name}: {head}")
-    except Exception as exc:  # noqa: BLE001 - report anything and keep going
+    except Exception as exc:  # noqa: BLE001 - report and continue with the next target
         error(fname, f"comparison error: {exc}")
-        ok_run = False
 
-    if ok_run:
+    if ok and result is not None:
         result.printout(target)
     else:
+        ok = False
         error(fname, "comparison failed")
 
-    if not keep_traces:
-        shutil.rmtree(etiss_dir, ignore_errors=True)
-        for tmp in (etiss_timing, etiss_trace, verilator_trace, match_file):
+    if not cfg.keep_traces:
+        shutil.rmtree(f.etiss_dir, ignore_errors=True)
+        for tmp in (etiss_timing, etiss_trace, f.verilator_trace, f.match):
             tmp.unlink(missing_ok=True)
-        # Drop the scratch CWD (it holds the model's `trace_hart_*.dasm`).
-    
     shutil.rmtree(run_cwd, ignore_errors=True)
-    return ok_run
+    return ok
 
 
 # --------------------------------------------------------------------------
-# CLI / driver
+# Build
 # --------------------------------------------------------------------------
-def parse_hw_configs(values):
-    parsed = []
-    for v in values:
-        try:
-            vlen, vlane = (int(x) for x in v.split(","))
-            parsed.append((vlen, vlane))
-        except ValueError:
-            error(
-                "parse_hw_configs", f"bad --hw-config '{v}' (expect VLEN,VLANE_WIDTH)"
-            )
-            sys.exit(1)
-    return parsed
+def is_suite_built(cfg: Config) -> bool:
+    """Any objdump *_dump.txt means the build finished its POST_BUILD steps."""
+    return cfg.suite_dir.exists() and any(cfg.suite_dir.glob("*_dump.txt"))
 
 
-# --------------------------------------------------------------------------
-# Build orchestration (build a perf-trace suite if not already built)
-# --------------------------------------------------------------------------
-def read_cmake_cache(build_dir: pathlib.Path) -> dict:
-    """Parse `KEY:TYPE=value` lines from a build dir's CMakeCache.txt."""
-    cache = build_dir / "CMakeCache.txt"
-    if not cache.exists():
-        return {}
-    vals = {}
-    for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if line and ":" in line and "=" in line:
-            key, _, value = line.partition("=")
-            key = key.partition(":")[0]
-            vals[key] = value
-    return vals
-
-
-def is_suite_built(arch: str, vlen: int, vlane: int, suite: str) -> bool:
-    """True iff the suite has built artefacts for this repo's layout."""
-    d = suite_dir(arch, vlen)
-    if not d.exists():
-        return False
-    # Any objdump dump means the build finished its POST_BUILD steps.
-    if not any(d.glob("*_dump.txt")):
-        return False
-    return True
-
-
-def build_suite(arch: str, vlen: int, vlane: int, suite: str) -> bool:
-    """Build the suite in this repo via scripts/build_programs.sh.
-
-    Note: this repo does not ship the original repo's `build-tests.sh --pperf`
-    (perf-trace) build.  The suite is normally built with scripts/build_programs.sh
-    (which already produces the objdump `*_dump.txt` artefacts the comparison
-    needs).  If it is not built yet, we trigger that build once.
-    """
+def build_suite(cfg: Config) -> bool:
     script = pathlib.Path(__file__).parent.parent / "build_programs.sh"
     if not script.exists():
-        error(
-            "build",
-            f"build helper not found ({script}); build the suite first via scripts/build_programs.sh",
-        )
+        error("build", f"build helper not found ({script})")
         return False
-    info("build", f"Building {suite} via {script} ...")
+    info("build", f"Building {cfg.suite} via {script} ...")
     proc = subprocess.run([str(script), "--mlperftiny", "--scalar-core", SCALAR_CORE])
     if proc.returncode != 0:
         error("build", f"build_programs.sh failed with code {proc.returncode}")
         return False
-    if not is_suite_built(arch, vlen, vlane, suite):
+    if not is_suite_built(cfg):
         error("build", "build reported success but artifacts missing")
         return False
     return True
 
 
-def ensure_suite_built(
-    arch: str,
-    vlen: int,
-    vlane: int,
-    suite: str,
-    rebuild: bool,
-    no_build: bool,
-    dry_run: bool,
-) -> bool:
-    """Default: build with --pperf only if not already built for this config."""
-    if rebuild:
-        if dry_run:
-            info("build", f"(dry-run) would rebuild {suite} @ zvl{vlen}b/vlane{vlane}")
-            return True
-        return build_suite(arch, vlen, vlane, suite)
-
-    if is_suite_built(arch, vlen, vlane, suite):
-        info("build", f"{suite} already built @ zvl{vlen}b/vlane{vlane}")
+def ensure_suite_built(cfg: Config, rebuild: bool, no_build: bool) -> bool:
+    if not rebuild and is_suite_built(cfg):
+        info("build", f"{cfg.suite} already built")
         return True
-
     if no_build:
-        error(
-            "build", f"{suite} not built for zvl{vlen}b/vlane{vlane} and --no-build set"
-        )
+        error("build", f"{cfg.suite} not built and --no-build set")
         return False
-
-    if dry_run:
-        info("build", f"(dry-run) would build {suite} @ zvl{vlen}b/vlane{vlane}")
+    if cfg.dry_run:
+        info("build", f"(dry-run) would build {cfg.suite}")
         return True
+    return build_suite(cfg)
 
-    return build_suite(arch, vlen, vlane, suite)
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def parse_hw_configs(values) -> list[tuple[int, int]]:
+    parsed = []
+    for v in values:
+        try:
+            vlen, vlane = (int(x) for x in v.split(","))
+        except ValueError:
+            error("parse_hw_configs", f"bad --hw-config '{v}' (expect VLEN,VLANE_WIDTH)")
+            sys.exit(1)
+        parsed.append((vlen, vlane))
+    return parsed
+
+
+def parse_args() -> argparse.Namespace:
+    d = Config()
+    p = argparse.ArgumentParser(description="ETISS vs Verilator comparison (tmpfs traces).")
+    p.add_argument("--arch", default=d.arch)
+    p.add_argument("--suite", default=d.suite, help="embench_iot | simple-patterns | mlperftiny")
+    p.add_argument("--hw-config", action="append", dest="hw_configs", help="VLEN,VLANE_WIDTH (repeatable). Default 128,32")
+    p.add_argument("-t", "--target", action="append", help="target (repeatable)")
+    p.add_argument("--trace-root", default=str(d.trace_root), help="tmpfs mount root")
+    p.add_argument("--keep-traces", action="store_true", help="don't delete tmpfs traces")
+    p.add_argument("--dry-run", action="store_true", help="print commands, don't run")
+    p.add_argument("--rerun-verilator", action="store_true", help="run Verilator even if its trace exists")
+    p.add_argument("--mem-ports", type=int, default=d.mem_ports)
+    p.add_argument("--mem-w", type=int, default=d.mem_w)
+    p.add_argument("--mem-latency", type=int, default=d.mem_latency)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--rebuild", action="store_true", help="always (re)build the suite")
+    g.add_argument("--no-build", action="store_true", help="never build; fail if the suite is not built")
+    return p.parse_args()
 
 
 def main() -> None:
-    global ARCH, BENCHMARK_SUITE
-    global VERILATOR_MEM_PORTS, VERILATOR_MEM_W, VERILATOR_MEM_LATENCY
+    args = parse_args()
+    cfg = Config(
+        arch=args.arch,
+        suite=args.suite,
+        trace_root=pathlib.Path(args.trace_root).resolve(),
+        keep_traces=args.keep_traces,
+        dry_run=args.dry_run,
+        rerun_verilator=args.rerun_verilator,
+        mem_ports=args.mem_ports,
+        mem_w=args.mem_w,
+        mem_latency=args.mem_latency,
+    )
+    configs = parse_hw_configs(args.hw_configs) if args.hw_configs else DEFAULT_HW_CONFIGS
+    targets = args.target or cfg.default_targets
 
-    parser = argparse.ArgumentParser(
-        prog="v3-run",
-        description="Per-target disk-free ETISS vs Verilator comparison (tmpfs traces).",
-    )
-    parser.add_argument("--arch", default=ARCH)
-    parser.add_argument("--suite", default=BENCHMARK_SUITE)
-    parser.add_argument(
-        "--hw-config",
-        action="append",
-        dest="hw_configs",
-        help="VLEN,VLANE_WIDTH (repeatable). Default 128,32",
-    )
-    parser.add_argument("-t", "--target", action="append", help="target (repeatable)")
-    parser.add_argument(
-        "--trace-root", default="/mnt/traces_ram", help="tmpfs mount root"
-    )
-    parser.add_argument(
-        "--keep-traces", action="store_true", help="don't delete tmpfs traces"
-    )
-    parser.add_argument(
-        "--dry-run", action="store_true", help="print commands, don't run"
-    )
-    parser.add_argument("--mem-ports", type=int, default=VERILATOR_MEM_PORTS)
-    parser.add_argument("--mem-w", type=int, default=VERILATOR_MEM_W)
-    parser.add_argument("--mem-latency", type=int, default=VERILATOR_MEM_LATENCY)
-    build_group = parser.add_mutually_exclusive_group()
-    build_group.add_argument(
-        "--rebuild", action="store_true", help="always (re)build the suite with --pperf"
-    )
-    build_group.add_argument(
-        "--no-build",
-        action="store_true",
-        help="never build; fail if the suite is not built",
-    )
-    args = parser.parse_args()
-
-    ARCH, BENCHMARK_SUITE = args.arch, args.suite
-
-    # Override memory model params if provided.
-    VERILATOR_MEM_PORTS = args.mem_ports
-    VERILATOR_MEM_W = args.mem_w
-    VERILATOR_MEM_LATENCY = args.mem_latency
-
-    configs = (
-        parse_hw_configs(args.hw_configs) if args.hw_configs else DEFAULT_HW_CONFIGS
-    )
-    targets = args.target if args.target else default_suite_tests()
-
-    trace_root = pathlib.Path(args.trace_root).resolve()
-    ensure_trace_root(trace_root)
-    match_dir = trace_root / "match"
+    ensure_trace_root(cfg.trace_root)
 
     ok_total = True
     for vlen, vlane in configs:
-        info("v3-run", f"HW config zvl{vlen}b / vlane{vlane} ({len(targets)} targets)")
-        # Build the suite (with traces) if it isn't already built for this config.
-        if not ensure_suite_built(
-            ARCH,
-            vlen,
-            vlane,
-            BENCHMARK_SUITE,
-            rebuild=args.rebuild,
-            no_build=args.no_build,
-            dry_run=args.dry_run,
-        ):
-            warn(
-                "v3-run",
-                f"skipping {BENCHMARK_SUITE} @ zvl{vlen}b/vlane{vlane}: build failed",
-            )
+        info("runner", f"HW config zvl{vlen}b / vlane{vlane} ({len(targets)} targets)")
+        if not ensure_suite_built(cfg, rebuild=args.rebuild, no_build=args.no_build):
+            warn("runner", f"skipping {cfg.suite} @ zvl{vlen}b/vlane{vlane}: build failed")
             ok_total = False
             continue
         for target in targets:
-            success(
-                "v3-run",
-                f"=== {target} @ zvl{vlen}b / vlane{vlane} ===",
-            )
-            ok = compare_target(
-                target,
-                vlen,
-                vlane,
-                trace_root,
-                keep_traces=args.keep_traces,
-                dry_run=args.dry_run,
-                match_dir=match_dir,
-            )
+            success("runner", f"=== {target} @ zvl{vlen}b / vlane{vlane} ===")
+            ok = compare_target(cfg, target, vlen, vlane)
             ok_total &= ok
             if not ok:
-                warn("v3-run", f"{target} failed")
+                warn("runner", f"{target} failed")
 
-    # Clean the match/near-empty dirs unless keeping traces (best effort).
-    if not args.keep_traces and match_dir.exists():
+    match_dir = cfg.trace_root / "match"
+    if not cfg.keep_traces and match_dir.exists():
         try:
-            match_dir.rmdir()
+            match_dir.rmdir()  # only if empty
         except OSError:
             pass
 
     if ok_total:
-        success("v3-run", "All comparisons completed")
+        success("runner", "All comparisons completed")
     else:
         sys.exit(1)
 

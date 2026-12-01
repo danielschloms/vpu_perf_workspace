@@ -1,273 +1,227 @@
+"""Per-instruction comparison of an ETISS timing trace against a Verilator itrace.
+
+Inputs:
+  * ETISS timing CSV: a header line of stage names, then one line of stage
+    times per instruction (repeated header lines, starting with "I", are skipped),
+  * ETISS assembly trace: "0x<pc> ; <instr> # <binary encoding> ...", one line
+    per instruction, in step with the timing CSV,
+  * Verilator itrace: "<pc>, <encoding>, <cycle>, <delta>".
+
+Only the region between the labels address_match_start and address_match_end
+(from the objdump files) is compared. Per instruction, the ETISS delta is the
+EX_stg difference to the previous instruction and the RTL delta is the itrace
+delta. The result has CPI on both sides, ASD (sum of |dE - dV|) and the vector
+statistics; each instruction is also written to the match file.
+"""
+
 import pathlib
-from util import error, success, red, blue, green
+from dataclasses import dataclass, field
+from typing import TextIO
+
+from util import blue, error, green, red, success, warn
+from vector_stats import VectorStats
 
 START_LABEL = "address_match_start"
 END_LABEL = "address_match_end"
+CYCLE_STAGE = "EX_stg"
 
 
 class ParseException(Exception):
-    def __init__(self, *args):
-        super().__init__(*args)
-
     def __str__(self):
-        return "ParseException"
+        return "ParseException" + (f": {self.args[0]}" if self.args else "")
 
 
+@dataclass
 class CmpResult:
-    def __init__(
-        self,
-        cpi_etiss: float,
-        cpi_verilator: float,
-        sum_diff: int,
-        n_instrs: int,
-    ):
-        self.cpi_etiss = cpi_etiss
-        self.cpi_verilator = cpi_verilator
-        self.cpi_error_pct = ((cpi_etiss / cpi_verilator) - 1) * 100
-        self.sum_diff = sum_diff
-        self.n_instrs = n_instrs
+    cpi_etiss: float
+    cpi_verilator: float
+    sum_diff: int
+    n_instrs: int
+    vstats: VectorStats = field(default_factory=VectorStats)
 
-    def printout(self, name: str):
+    @property
+    def cpi_error_pct(self) -> float:
+        return (self.cpi_etiss / self.cpi_verilator - 1) * 100
+
+    @property
+    def adi(self) -> float:
+        return self.sum_diff / self.n_instrs
+
+    def printout(self, name: str) -> None:
+        # NOTE: scripts/calib/*.py parse "CPI Error <x>% | ASD <n>"; keep the format.
         abs_err = abs(self.cpi_error_pct)
-        fun_err = red if abs_err >= 5.0 else blue if abs_err >= 2.5 else green
-        err_str = fun_err(f"{self.cpi_error_pct:.4f}")
-        adi: float = self.sum_diff / self.n_instrs
-        fun_adi: function = red if adi >= 0.25 else blue if adi >= 0.1 else green
-        adi_str: str = fun_adi(f"{adi:.4f}")
+        col_err = red if abs_err >= 5.0 else blue if abs_err >= 2.5 else green
+        col_adi = red if self.adi >= 0.25 else blue if self.adi >= 0.1 else green
         success(
             name,
-            f"CPI ETISS {self.cpi_etiss:.4f} | CPI RTL {self.cpi_verilator:.4f} | CPI Error {err_str}% | ASD {self.sum_diff} | ADI {adi_str}",
+            f"CPI ETISS {self.cpi_etiss:.4f} | CPI RTL {self.cpi_verilator:.4f} | "
+            f"CPI Error {col_err(f'{self.cpi_error_pct:.4f}')}% | ASD {self.sum_diff} | "
+            f"ADI {col_adi(f'{self.adi:.4f}')}",
         )
+        for line in self.vstats.lines(self.n_instrs, self.sum_diff):
+            print(line)
+
+
+# --------------------------------------------------------------------------
+# Parsing
+# --------------------------------------------------------------------------
+def read_label_addresses(dump_file: pathlib.Path) -> tuple[int, int]:
+    """(start, end) addresses of the match labels in an objdump; 0 if missing."""
+    start = end = 0
+    with open(dump_file, encoding="utf-8") as f:
+        for line in f:
+            if f"<{START_LABEL}>:" in line:
+                start = int(line.split(" ")[0], 16)
+            elif f"<{END_LABEL}>:" in line:
+                end = int(line.split(" ")[0], 16)
+    return start, end
 
 
 def read_addresses(
     verilator_dump_file: pathlib.Path,
     etiss_dump_file: pathlib.Path,
     verilator_addr_offset: int = 0,
-) -> tuple[dict, bool]:
-    """Returns a dictionary with start and end addresses.
+) -> dict[str, int] | None:
+    """Start/end addresses on both sides, or None if any is missing.
 
-    ``verilator_addr_offset`` translates the Verilator objdump (ELF logical)
-    addresses into the address space the model writes in its ``--itrace``.  The
-    cv32a60x model records committed PCs on the physical address bus (base
-    0x80000000), so the two spaces differ by a constant offset.
+    ``verilator_addr_offset`` maps objdump (logical) addresses to the address
+    space of the Verilator itrace (cv32a60x records physical PCs).
     """
-    fname = "CMP: read_addresses"
-    verilator_start = 0
-    verilator_end = 0
-    etiss_start = 0
-    etiss_end = 0
+    fname = "read_addresses"
+    addrs = {}
+    for side, dump in (("e", etiss_dump_file), ("v", verilator_dump_file)):
+        try:
+            start, end = read_label_addresses(dump)
+        except OSError:
+            error(fname, f"Could not read dump {dump}")
+            return None
+        if not start or not end:
+            error(fname, f"{START_LABEL}/{END_LABEL} not found in {dump}")
+            return None
+        offset = verilator_addr_offset if side == "v" else 0
+        addrs[f"{side}_start"], addrs[f"{side}_end"] = start + offset, end + offset
+    return addrs
 
-    ok = True
 
+def parse_etiss_line(line: str) -> tuple[int, int, str]:
+    """(pc, encoding, instr name) of an ETISS assembly trace line."""
     try:
-        with open(verilator_dump_file, "r", encoding="utf-8") as verilator_dump:
-            for line in verilator_dump:
-                if f"<{START_LABEL}>:" in line:
-                    verilator_start = int(line.split(" ")[0], 16)
-                if f"<{END_LABEL}>:" in line:
-                    verilator_end = int(line.split(" ")[0], 16)
-    except:
-        error(f"(AddressMatcher) Could not find {verilator_dump_file} Verilator dump")
-        ok = False
+        f = line.split(" ")
+        return int(f[0], 16), int(f[4], 2), f[2]
+    except (IndexError, ValueError) as exc:
+        raise ParseException(f"ETISS trace line {line!r}") from exc
 
-    verilator_start += verilator_addr_offset
-    verilator_end += verilator_addr_offset
 
-    if verilator_start == 0:
-        error(fname, "Error Verilator start")
-    if verilator_end == 0:
-        error(fname, "Error Verilator end")
-
+def parse_verilator_line(line: str) -> tuple[int, int, int, int]:
+    """(pc, encoding, cycle, delta) of a Verilator itrace line."""
     try:
-        with open(etiss_dump_file, "r", encoding="utf-8") as etiss_dump:
-            for line in etiss_dump:
-                if f"<{START_LABEL}>:" in line:
-                    etiss_start = int(line.split(" ")[0], 16)
-                if f"<{END_LABEL}>:" in line:
-                    etiss_end = int(line.split(" ")[0], 16)
-    except:
-        error(f"(AddressMatcher) Could not find {etiss_dump_file} Verilator dump")
-        ok = False
-
-    if etiss_start == 0:
-        error(fname, "Error ETISS start")
-    if etiss_end == 0:
-        error(fname, "Error ETISS end")
-
-    return {
-        "e_start": etiss_start,
-        "e_end": etiss_end,
-        "v_start": verilator_start,
-        "v_end": verilator_end,
-    }, ok
+        f = line.split(",")
+        return int(f[0], 16), int(f[1], 16), int(f[2]), int(f[3])
+    except (IndexError, ValueError) as exc:
+        raise ParseException(f"Verilator trace line {line!r}") from exc
 
 
-def parse_etiss_line(line: str):
-    split_line = line.split(" ")
-    pc = int(split_line[0][2:].lstrip("0"), base=16)
-    asm = int(split_line[4], 2)
-    instr = split_line[2]
-    return pc, asm, instr
+def next_timing(timing: TextIO) -> list[str] | None:
+    """Next ETISS timing line as fields, skipping repeated headers; None at EOF."""
+    for line in timing:
+        if not line.startswith("I"):
+            return line.strip().split(",")
+    return None
 
 
-def parse_verilator_line(line: str):
-    fname = "parse_verilator_line"
-    split_line = line.strip().split(",")
-    try:
-        pc = int(split_line[0], base=16)
-        asm = int(split_line[1], base=16)
-        delta = int(split_line[3])
-        cycles = int(split_line[2])
-        return pc, asm, cycles, delta
-    except:
-        error(fname, "Could not parse line!")
-        raise ParseException
-
-
-def parse_stages(line: str) -> dict[str, int]:
-    split_line = line.strip().split(",")
-    stages = {}
-    for i, stage in enumerate(split_line):
-        stages[stage] = i
-    return stages
-
-
+# --------------------------------------------------------------------------
+# Comparison
+# --------------------------------------------------------------------------
 def analyze_traces(
     etiss_timing_path: pathlib.Path,
     etiss_trace_path: pathlib.Path,
     verilator_trace_path: pathlib.Path,
     match_path: pathlib.Path,
     addresses: dict[str, int],
-    write_match: bool,
-    keep_traces: bool = False,
-    print_stages: bool = True,
-) -> tuple[CmpResult, bool]:
-
-    with open(etiss_trace_path, "r", encoding="utf-8") as etiss_trace, open(
-        verilator_trace_path, "r", encoding="utf-8"
-    ) as verilator_trace, open(
-        etiss_timing_path, "r", encoding="utf-8"
-    ) as etiss_timing, open(
+) -> tuple[CmpResult | None, bool]:
+    fname = "analyze_traces"
+    with open(etiss_trace_path, encoding="utf-8") as etiss_trace, open(
+        verilator_trace_path, encoding="utf-8"
+    ) as verilator_trace, open(etiss_timing_path, encoding="utf-8") as etiss_timing, open(
         match_path, "w", encoding="utf-8"
     ) as match_file:
+        stages = etiss_timing.readline().strip().split(",")
+        cyc_idx = stages.index(CYCLE_STAGE)
 
-        stage_line = etiss_timing.readline()
-        stages = parse_stages(stage_line)
-        stages_to_print = stages.keys() if print_stages else []
-
-        # Skip first line (ETISS trace skips first instruction)
+        # The ETISS trace skips the first instruction: drop it on the other two.
         etiss_timing.readline()
         verilator_trace.readline()
 
-        timing_stage_index = stages["EX_stg"]
-
-        sum_diff = 0
-        cycles_e_prev = 0
-        cycles_e_start = 0
-        cycles_v_start = 0
-
-        # Skip to start address ETISS
-        start_found_e = False
-        start_found_v = False
+        # Skip to the start address on both sides.
         while True:
-            timing_line = etiss_timing.readline()
-            if timing_line[0] == "I":
-                continue
-
-            etiss_line = etiss_trace.readline()
-            pc_e, _, _ = parse_etiss_line(etiss_line)
+            timing = next_timing(etiss_timing)
+            if timing is None:
+                error(fname, "No ETISS start address found")
+                return None, False
+            pc_e, _, _ = parse_etiss_line(etiss_trace.readline())
             if pc_e == addresses["e_start"]:
-                cycles_e_prev = int(timing_line.strip().split(",")[timing_stage_index])
-                cycles_e_start = cycles_e_prev
-                start_found_e = True
+                cycles_e_start = cycles_e_prev = int(timing[cyc_idx])
                 break
-
-        # Skip to start address Verilator
-        while True:
-            verilator_line = verilator_trace.readline()
-            if not verilator_line:
-                error("analyze", "No Verilator start address found")
-                return (CmpResult(0, 0, 0, 0), False)
-            pc_v, asm, cycles, delta = parse_verilator_line(verilator_line)
+        for line in verilator_trace:
+            pc_v, _, cycles_v_start, _ = parse_verilator_line(line)
             if pc_v == addresses["v_start"]:
-                cycles_v_start = cycles
-                start_found_v = True
                 break
+        else:
+            error(fname, "No Verilator start address found")
+            return None, False
 
-        if not (start_found_e and start_found_v):
-            print("Error!")
-            return (CmpResult(0, 0, 0, 0), False)
-
-        n_instrs = 0
-        running_cycles_v = 0
-        nonzero_diffs = 0
-        # Analyze
-        while True:
-            timing_line = etiss_timing.readline()
-            if not timing_line:
-                break
-            if timing_line[0] == "I":
-                continue
-
-            etiss_trace_line = etiss_trace.readline()
-            verilator_trace_line = verilator_trace.readline()
-
-            pc_e, asm_e, instr = parse_etiss_line(etiss_trace_line)
-            try:
-                pc_v, asm_v, cycles_v, delta_v = parse_verilator_line(
-                    verilator_trace_line
-                )
-            except:
-                print("Ouch")
-                raise ParseException
+        n_instrs = sum_diff = 0
+        n_desync, first_desync = 0, None
+        cycles_v = cycles_v_start
+        vstats = VectorStats()
+        while (timing := next_timing(etiss_timing)) is not None:
+            pc_e, asm_e, instr = parse_etiss_line(etiss_trace.readline())
+            pc_v, asm_v, cyc_v, delta_v = parse_verilator_line(verilator_trace.readline())
 
             if pc_e == addresses["e_end"] or pc_v == addresses["v_end"]:
                 if pc_e != addresses["e_end"]:
-                    print("Did not reach end on ETISS")
+                    warn(fname, "Did not reach end on ETISS")
                 if pc_v != addresses["v_end"]:
-                    print("Did not reach end on Verilator")
+                    warn(fname, "Did not reach end on Verilator")
                 break
 
-            running_cycles_v = cycles_v
+            cycles_v = cyc_v
             n_instrs += 1
-
-            timing_split = timing_line.strip().split(",")
-            cycles_e = int(timing_split[timing_stage_index])
+            if asm_e != asm_v:
+                # Different instruction streams: the per-instruction deltas from
+                # here on compare different instructions (functional mismatch).
+                n_desync += 1
+                if first_desync is None:
+                    first_desync = (n_instrs, pc_e, asm_e, pc_v, asm_v)
+            cycles_e = int(timing[cyc_idx])
             delta_e = cycles_e - cycles_e_prev
-
-            delta_diff = delta_e - delta_v
-            if delta_diff != 0:
-                nonzero_diffs = nonzero_diffs + 1
-            sum_diff = sum_diff + abs(delta_diff)
-
             cycles_e_prev = cycles_e
+            diff = delta_e - delta_v
+            sum_diff += abs(diff)
+            vstats.add(instr, asm_e, abs(diff))
 
-            if write_match:
-                match_file.write(
-                    f"{pc_e:08x} | {instr:10} | {asm_e:08x} | {asm_v:08x} | dE: {delta_e:4} | dV: {delta_v:4} | diff: {delta_diff:4} | "
-                )
-                stage_str = "".join(
-                    [
-                        f"{stage}: {timing_split[stages[stage]]} | "
-                        for stage in stages_to_print
-                    ]
-                )
-                match_file.write(stage_str + "\n")
+            # NOTE: scripts/calib/{cmp,stages}.py parse this format.
+            match_file.write(
+                f"{pc_e:08x} | {instr:10} | {asm_e:08x} | {asm_v:08x} | "
+                f"dE: {delta_e:4} | dV: {delta_v:4} | diff: {diff:4} | "
+                + "".join(f"{s}: {timing[i]} | " for i, s in enumerate(stages))
+                + "\n"
+            )
 
-        total_cycles_e = cycles_e_prev - cycles_e_start
-        total_cycles_v = running_cycles_v - cycles_v_start
-        cpi_e = total_cycles_e / n_instrs
-        cpi_v = total_cycles_v / n_instrs
-
-    if not keep_traces:
-        pass
-        # Delete traces
-        # verilator_trace_path.unlink()
-        # etiss_trace_path.unlink()
-        # etiss_timing_path.unlink()
-
-    return (CmpResult(cpi_e, cpi_v, sum_diff, n_instrs), True)
+    if first_desync is not None:
+        n, pc_e, asm_e, pc_v, asm_v = first_desync
+        warn(
+            fname,
+            f"DESYNC: ETISS and RTL execute different instructions from match line {n} "
+            f"(ETISS {pc_e:08x}: {asm_e:08x}, RTL {pc_v:08x}: {asm_v:08x}); "
+            f"{n_desync} of {n_instrs} pairs differ, ASD/CPI are unreliable",
+        )
+    if n_instrs == 0:
+        error(fname, "No instructions between start and end address")
+        return None, False
+    cpi_e = (cycles_e_prev - cycles_e_start) / n_instrs
+    cpi_v = (cycles_v - cycles_v_start) / n_instrs
+    return CmpResult(cpi_e, cpi_v, sum_diff, n_instrs, vstats), True
 
 
 def compare_fast(
@@ -278,22 +232,10 @@ def compare_fast(
     verilator_trace_file: pathlib.Path,
     match_file: pathlib.Path,
     verilator_addr_offset: int = 0,
-) -> tuple[CmpResult, bool]:
-
-    addresses, ok_addresses = read_addresses(
-        verilator_dump_file, etiss_dump_file, verilator_addr_offset
-    )
-
-    if not ok_addresses:
-        return (0, 0, 0, 0, 0, False)
-
+) -> tuple[CmpResult | None, bool]:
+    addresses = read_addresses(verilator_dump_file, etiss_dump_file, verilator_addr_offset)
+    if addresses is None:
+        return None, False
     return analyze_traces(
-        etiss_timing_file,
-        etiss_trace_file,
-        verilator_trace_file,
-        match_file,
-        addresses,
-        write_match=True,
-        keep_traces=False,
-        print_stages=True,
+        etiss_timing_file, etiss_trace_file, verilator_trace_file, match_file, addresses
     )
