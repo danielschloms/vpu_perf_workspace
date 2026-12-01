@@ -1,0 +1,16 @@
+# RTL pins, written by scripts/rtl_pins.sh pin on 2026-12-01.
+# path  commit  origin
+rtl/vicuna2/rtl/cv32a60x 67cdafd0d25359052d21f4193fcb709e7b93427a git@github.com:ParkerJones567/cva6.git
+rtl/vicuna2/rtl/cv32a60x/core/cache_subsystem/hpdcache 04de80896981527c34fbbd35d7b1ef787a082d7c https://github.com/openhwgroup/cv-hpdcache.git
+rtl/vicuna2/rtl/cv32a60x/core/cvfpu 3116391bf66660f806b45e212b9949c528b4e270 https://github.com/openhwgroup/cvfpu.git
+rtl/vicuna2/rtl/cv32a60x/core/cvfpu/src/common_cells 6aeee85d0a34fedc06c14f04fd6363c9f7b4eeea https://github.com/pulp-platform/common_cells.git
+rtl/vicuna2/rtl/cv32a60x/core/cvfpu/src/fpu_div_sqrt_mvp 86e1f558b3c95e91577c41b2fc452c86b04e85ac https://github.com/pulp-platform/fpu_div_sqrt_mvp.git
+rtl/vicuna2/rtl/cv32a60x/core/cvfpu/tb/flexfloat 28be2d4fbf41b38fc37763bb6e90a1c88f6aaa61 https://github.com/oprecomp/flexfloat.git
+rtl/vicuna2/rtl/cv32e40x e898ef54f3ea88aef6b1537db9b0102517da5984 git@github.com:ParkerJones567/cv32e40x_f_zhf.git
+rtl/vicuna2/rtl/fpu_ss 823a7fc1cca17ce4238cc460bdbb6a442bf9bec8 git@github.com:ParkerJones567/fpu_ss.git
+rtl/vicuna2/rtl/vicuna2_core ec5cd8533b88d49214dea53735d64b2b15f0ab4c git@github.com:vproc/vicuna2_core.git
+rtl/vicuna2/rtl/vicuna2_core/cvfpu 2c7947726a0859c08cc27cbbd45662424dedb41e https://github.com/openhwgroup/cvfpu.git
+rtl/vicuna2/rtl/vicuna2_core/cvfpu/src/common_cells 6aeee85d0a34fedc06c14f04fd6363c9f7b4eeea https://github.com/pulp-platform/common_cells.git
+rtl/vicuna2/rtl/vicuna2_core/cvfpu/src/fpu_div_sqrt_mvp 86e1f558b3c95e91577c41b2fc452c86b04e85ac https://github.com/pulp-platform/fpu_div_sqrt_mvp.git
+rtl/vicuna2/rtl/vicuna2_core/cvfpu/tb/flexfloat 28be2d4fbf41b38fc37763bb6e90a1c88f6aaa61 https://github.com/oprecomp/flexfloat.git
+rtl/vicuna2/rtl/vicuna2_core/pulp_common_cells 385cc9e92bdae85ecebe996640a5d457ec845888 https://github.com/pulp-platform/common_cells.git

@@ -203,10 +203,14 @@ endif()
 #Create the verilated model 
 add_executable(verilated_model)
 
+# Testbench: generic part in verilator/common, core-specific hooks in
+# verilator/<core>/tb_core_<core>.cpp
+set(TB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/verilator)
 target_sources(verilated_model PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/verilator_support_${SCALAR_CORE}.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/verilator_support_${SCALAR_CORE}.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/verilator_main.cpp)
+    ${TB_DIR}/common/verilator_main.cpp
+    ${TB_DIR}/common/tb_memory.cpp
+    ${TB_DIR}/${SCALAR_CORE}/tb_core_${SCALAR_CORE}.cpp)
+target_include_directories(verilated_model PRIVATE ${TB_DIR}/common)
 
 if(${SCALAR_CORE} STREQUAL "cv32e40x")
     verilate(verilated_model SOURCES ${DESIGN_SRC_OBI} ${CV32E40X_SOURCE} ${VICUNA_FPU_SRCS} ${VICUNA_SRCS} ${FPU_SS_SOURCE} ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/vproc_top.sv
@@ -214,7 +218,7 @@ if(${SCALAR_CORE} STREQUAL "cv32e40x")
         TOP_MODULE vproc_top
         PREFIX Vvproc_top
         ${TRACE}
-        VERILATOR_ARGS -cc -exe ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/verilator_main.cpp --unroll-count 1024
+        VERILATOR_ARGS -cc -exe ${TB_DIR}/common/verilator_main.cpp --unroll-count 1024
         -Wno-WIDTH -Wno-PINMISSING -Wno-UNOPTFLAT
         -Wno-UNSIGNED -Wno-IMPLICIT -Wno-LITENDIAN -Wno-CASEINCOMPLETE
         -Wno-SYMRSVDWORD -Wno-BLKANDNBLK -Wno-BLKSEQ -Wno-SYNCASYNCNET
@@ -244,7 +248,7 @@ elseif(${SCALAR_CORE} STREQUAL "cv32a60x") #TODO: Verify/Test support for floati
         TOP_MODULE vproc_top
         PREFIX Vvproc_top
         ${TRACE}
-        VERILATOR_ARGS -cc -exe ${CMAKE_CURRENT_SOURCE_DIR}/verilator/${SCALAR_CORE}/verilator_main.cpp --unroll-count 1024
+        VERILATOR_ARGS -cc -exe ${TB_DIR}/common/verilator_main.cpp --unroll-count 1024
         -Wno-WIDTH -Wno-PINMISSING -Wno-UNOPTFLAT
         -Wno-UNSIGNED -Wno-IMPLICIT -Wno-LITENDIAN -Wno-CASEINCOMPLETE
         -Wno-SYMRSVDWORD -Wno-BLKANDNBLK -Wno-BLKSEQ -Wno-SYNCASYNCNET

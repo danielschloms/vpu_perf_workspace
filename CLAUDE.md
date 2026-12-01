@@ -13,6 +13,9 @@ Evidence for each model change is in [scripts/cs-diff.md](scripts/cs-diff.md).
 - Calibration tools: `scripts/calib/` (`cmp.py`, `stages.py`, `vcd.py`, `regress.py`, `rebuild_regress.sh`, `embench.py`)
 - Test patterns: `programs/src/simple-patterns/src/*.S`
 - Traces: `/mnt/traces_ram/{verilator,match}/` (RAM disk)
+- RTL version: pinned in `rtl/rtl-pins.lock`; `scripts/rtl_pins.sh check|checkout|pin`. Run `check` before trusting RTL traces.
+- Verilator testbench: `rtl/vicuna2/verilator/common/` (generic) + `<core>/tb_core_<core>.cpp` (core signals).
+  Options: `--itrace`, `--trace <vcd> [--trace-start N --trace-end N]`, `--commit <prefix>` (xreg/vreg write logs).
 
 ## Hard rules
 
