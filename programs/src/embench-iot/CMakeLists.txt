@@ -37,7 +37,7 @@ if(NOT DEFINED VREG_W OR VREG_W STREQUAL "")
     set(VREG_W "128")
 endif()
 set(EMBENCH_MARCH "${RISCV_ARCH}_zvl${VREG_W}b" CACHE STRING "RISC-V machine arch")
-set(EMBENCH_MABI "ilp32" CACHE STRING "RISC-V machine ABI")
+set(EMBENCH_MABI "${RISCV_ABI}" CACHE STRING "RISC-V machine ABI")
 set(EMBENCH_OPT "-O3" CACHE STRING "Optimisation level")
 option(EMBENCH_ETISS "Build ETISS targets" ON)
 option(EMBENCH_VERILATOR "Build Vicuna2/Verilator targets" ON)
@@ -122,6 +122,10 @@ function(add_embench_benchmark bench sim)
             "-T${ETISS_RUNTIME}/etiss.ld"
         )
         target_link_libraries(${target} PRIVATE etiss_crt0 m)
+    elseif(PLATFORM STREQUAL "ara")
+        add_dependencies(${target} bsp_Ara)
+        target_link_options(${target} PRIVATE "-nostartfiles" "-T${ARA_LINKER}")
+        target_link_libraries(${target} PRIVATE bsp_Ara m)
     else()
     add_dependencies(${target} bsp_Vicuna)
         target_compile_options(${target} PRIVATE -Wno-array-bounds)
@@ -132,7 +136,7 @@ function(add_embench_benchmark bench sim)
         target_link_libraries(${target} PRIVATE bsp_Vicuna m)
     endif()
 
-    if(sim STREQUAL "verilator")
+    if(sim STREQUAL "verilator" AND NOT PLATFORM STREQUAL "ara")
         add_custom_command(TARGET ${target}
             POST_BUILD
             COMMAND ${CMAKE_OBJCOPY} -O binary "${CMAKE_CURRENT_BINARY_DIR}/${target}" "${CMAKE_CURRENT_BINARY_DIR}/${target}.bin"
@@ -154,7 +158,7 @@ function(add_embench_benchmark bench sim)
             COMMAND ${ETISS_PROCESSOR}
             -i${ETISS_INI}
             --vp.elf_file=${CMAKE_CURRENT_BINARY_DIR}/${target}
-            --arch.cpu=RV32IMACFDV_zvl${VREG_W}b
+            --arch.cpu=${ETISS_ARCH}
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     else()
         add_test(NAME ${TEST_NAME}

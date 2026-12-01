@@ -19,7 +19,7 @@ if(NOT DEFINED VREG_W OR VREG_W STREQUAL "")
     set(VREG_W "128")
 endif()
 set(SIMPLE_MARCH "${RISCV_ARCH}_zvl${VREG_W}b" CACHE STRING "RISC-V machine arch")
-set(SIMPLE_MABI "ilp32" CACHE STRING "RISC-V machine ABI")
+set(SIMPLE_MABI "${RISCV_ABI}" CACHE STRING "RISC-V machine ABI")
 set(SIMPLE_OPT "-O0" CACHE STRING "Optimisation level")
 option(SIMPLE_ETISS "Build ETISS targets" ON)
 option(SIMPLE_VERILATOR "Build Vicuna2/Verilator targets" ON)
@@ -39,6 +39,8 @@ function(add_simple_pattern src_path sim)
 
     if(sim STREQUAL "etiss")
         set(sim_inc "${ETISS_RUNTIME}")
+    elseif(sim STREQUAL "verilator" AND PLATFORM STREQUAL "ara")
+        set(sim_inc "${CMAKE_CURRENT_SOURCE_DIR}/src-ara")
     elseif(sim STREQUAL "verilator")
         set(sim_inc "${VICUNA_RUNTIME}")
     else()
@@ -47,7 +49,7 @@ function(add_simple_pattern src_path sim)
 
     add_executable(${target} ${src_path})
     target_include_directories(${target} PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${SIMPLE_SRC_DIR}"
         "${sim_inc}"
     )
     target_compile_options(${target} PRIVATE ${SIMPLE_CFLAGS})
@@ -61,6 +63,11 @@ function(add_simple_pattern src_path sim)
             "-T${ETISS_RUNTIME}/etiss.ld"
         )
         target_link_libraries(${target} PRIVATE etiss_crt0)
+    elseif(PLATFORM STREQUAL "ara")
+        target_compile_definitions(${target} PRIVATE VERILATOR=1 ARA=1)
+        add_dependencies(${target} bsp_Ara)
+        target_link_options(${target} PRIVATE "-nostartfiles" "-T${ARA_LINKER}")
+        target_link_libraries(${target} PRIVATE bsp_Ara)
     else()
         target_compile_definitions(${target} PRIVATE VERILATOR=1)
         target_compile_options(${target} PRIVATE -Wno-array-bounds)
@@ -72,7 +79,7 @@ function(add_simple_pattern src_path sim)
     endif()
 
     # ---------- post build: verilator .bin -> .vmem -> prog_<target>.txt ----
-    if(sim STREQUAL "verilator")
+    if(sim STREQUAL "verilator" AND NOT PLATFORM STREQUAL "ara")
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_OBJCOPY} -O binary "${CMAKE_CURRENT_BINARY_DIR}/${target}" "${CMAKE_CURRENT_BINARY_DIR}/${target}.bin"
             COMMAND srec_cat "${CMAKE_CURRENT_BINARY_DIR}/${target}.bin" -binary -offset 0x0000 -byte-swap 4 -o "${CMAKE_CURRENT_BINARY_DIR}/${target}.vmem" -vmem
@@ -91,7 +98,7 @@ function(add_simple_pattern src_path sim)
             COMMAND ${ETISS_PROCESSOR}
                 -i${ETISS_INI}
                 --vp.elf_file=${CMAKE_CURRENT_BINARY_DIR}/${target}
-                --arch.cpu=RV32IMACFDV_zvl${VREG_W}b
+                --arch.cpu=${ETISS_ARCH}
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     else()
         add_test(NAME ${target}
@@ -106,7 +113,13 @@ function(add_simple_pattern src_path sim)
     message(STATUS "simple-patterns: added ${target}")
 endfunction()
 
-file(GLOB SIMPLE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/*.S")
+# RV32 patterns (Vicuna2) in src/, RV64 patterns (Ara) in src-ara/.
+if(PLATFORM STREQUAL "ara")
+    set(SIMPLE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src-ara")
+else()
+    set(SIMPLE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
+endif()
+file(GLOB SIMPLE_SRC "${SIMPLE_SRC_DIR}/*.S")
 
 foreach(src_path ${SIMPLE_SRC})
     get_filename_component(name "${src_path}" NAME_WE)

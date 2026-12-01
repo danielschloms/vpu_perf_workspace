@@ -49,9 +49,24 @@ enable_testing()
 # RISC-V arch and the vector micro-architecture:
 #   rtl/vicuna2/build/<SCALAR_CORE>/<RISCV_ARCH>_zvl<VREG_W>_vl<VLANE_W>
 # where VREG_W is the vector register width (VLEN) and VLANE_W the lane width.
+# Target platform: vicuna2 (CV32E40X/CV32A60X + Vicuna2, RV32) or ara (CVA6 + Ara, RV64).
+# The RTL-side targets are called <prog>_verilator for both platforms.
+set(PLATFORM "vicuna2" CACHE STRING "Target platform: vicuna2 | ara")
 set(SCALAR_CORE "cv32e40x" CACHE STRING "Scalar core: cv32e40x | cv32a60x")
-set(RISCV_ARCH "rv32im_zve32x" CACHE STRING "RISC-V architecture config")
-set(VREG_W "128" CACHE STRING "Vector register width (VLEN) in bits")
+if(PLATFORM STREQUAL "ara")
+    set(RISCV_ARCH "rv64gcv" CACHE STRING "RISC-V architecture config")
+    set(RISCV_ABI "lp64d" CACHE STRING "RISC-V ABI")
+    set(VREG_W "2048" CACHE STRING "Vector register width (VLEN) in bits")
+    set(ETISS_ARCH "RV64IMACFDV_zvl${VREG_W}b" CACHE STRING "ETISS --arch.cpu")
+    # Ara links at 0x80000000: medlow cannot address it. Same flags for ETISS
+    # targets, so that both binaries contain the same code.
+    add_compile_options(-mcmodel=medany)
+else()
+    set(RISCV_ARCH "rv32im_zve32x" CACHE STRING "RISC-V architecture config")
+    set(RISCV_ABI "ilp32" CACHE STRING "RISC-V ABI")
+    set(VREG_W "128" CACHE STRING "Vector register width (VLEN) in bits")
+    set(ETISS_ARCH "RV32IMACFDV_zvl${VREG_W}b" CACHE STRING "ETISS --arch.cpu")
+endif()
 set(VLANE_W "32" CACHE STRING "Vector lane width in bits")
 set(VMEM_W "32" CACHE STRING "Vector memory interface width (bits)")
 set(VMEM_PORTS "1" CACHE STRING "Number of vector memory ports")
@@ -79,7 +94,11 @@ set(VERILATOR_MODEL "${VERILATOR_SIM_BUILD}/verilated_model")
 
 # ---- runtime libraries (shared by all suites) -----------------------------
 add_subdirectory(runtime/etiss)
-add_subdirectory(runtime/verilator_vicuna2)
+if(PLATFORM STREQUAL "ara")
+    add_subdirectory(runtime/ara)
+else()
+    add_subdirectory(runtime/verilator_vicuna2)
+endif()
 
 # ---- benchmark / program suites -------------------------------------------
 add_subdirectory(src)

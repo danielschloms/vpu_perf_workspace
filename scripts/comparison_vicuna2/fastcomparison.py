@@ -14,7 +14,9 @@ delta. The result has CPI on both sides, ASD (sum of |dE - dV|) and the vector
 statistics; each instruction is also written to the match file.
 """
 
+import bisect
 import pathlib
+import re
 from dataclasses import dataclass, field
 from typing import TextIO
 
@@ -65,6 +67,34 @@ class CmpResult:
 # --------------------------------------------------------------------------
 # Parsing
 # --------------------------------------------------------------------------
+ADDR_MASK = 0x7FFFFFFF  # the Vicuna2 testbench ignores bit 31: code runs at both aliases
+
+
+class SymbolMap:
+    """PC -> (function, offset), from the symbol lines of an objdump.
+
+    The ETISS and RTL binaries are linked separately (different runtimes), so
+    the same instruction has different absolute PCs and immediates; its
+    position relative to its function is the same on both sides."""
+
+    def __init__(self, dump_file: pathlib.Path, offset: int = 0):
+        syms = []
+        with open(dump_file, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"([0-9a-f]+) <([^>]+)>:", line)
+                if m:
+                    syms.append((int(m.group(1), 16) & ADDR_MASK, m.group(2)))
+        syms.sort()
+        self.addrs = [a for a, _ in syms]
+        self.names = [n for _, n in syms]
+        self.offset = offset
+
+    def locate(self, pc: int) -> tuple[str, int]:
+        pc = (pc - self.offset) & ADDR_MASK
+        i = bisect.bisect_right(self.addrs, pc) - 1
+        return (self.names[i], pc - self.addrs[i]) if i >= 0 else ("?", pc)
+
+
 def read_label_addresses(dump_file: pathlib.Path) -> tuple[int, int]:
     """(start, end) addresses of the match labels in an objdump; 0 if missing."""
     start = end = 0
@@ -138,6 +168,8 @@ def analyze_traces(
     verilator_trace_path: pathlib.Path,
     match_path: pathlib.Path,
     addresses: dict[str, int],
+    cycle_stage: str = CYCLE_STAGE,
+    symbols: tuple[SymbolMap, SymbolMap] | None = None,
 ) -> tuple[CmpResult | None, bool]:
     fname = "analyze_traces"
     with open(etiss_trace_path, encoding="utf-8") as etiss_trace, open(
@@ -146,7 +178,7 @@ def analyze_traces(
         match_path, "w", encoding="utf-8"
     ) as match_file:
         stages = etiss_timing.readline().strip().split(",")
-        cyc_idx = stages.index(CYCLE_STAGE)
+        cyc_idx = stages.index(cycle_stage)
 
         # The ETISS trace skips the first instruction: drop it on the other two.
         etiss_timing.readline()
@@ -173,6 +205,11 @@ def analyze_traces(
         n_instrs = sum_diff = 0
         n_desync, first_desync = 0, None
         pc_offset = addresses["v_start"] - addresses["e_start"]
+
+        def same_instr(pc_e: int, pc_v: int) -> bool:
+            if symbols:
+                return symbols[0].locate(pc_e) == symbols[1].locate(pc_v)
+            return (pc_v - pc_offset) & ADDR_MASK == pc_e & ADDR_MASK
         cycles_v = cycles_v_start
         vstats = VectorStats()
         while (timing := next_timing(etiss_timing)) is not None:
@@ -188,12 +225,11 @@ def analyze_traces(
 
             cycles_v = cyc_v
             n_instrs += 1
-            # Different PCs = different instruction streams: the per-instruction
-            # deltas from here on compare different instructions (functional
-            # mismatch). Encodings may legitimately differ: the ETISS and RTL
-            # ELFs are linked separately, so data addresses (immediates) differ.
-            # The RTL testbench ignores bit 31, so code runs at both aliases.
-            if (pc_v - pc_offset) & 0x7FFFFFFF != pc_e & 0x7FFFFFFF:
+            # Different instructions (function + offset) = different instruction
+            # streams: the per-instruction deltas from here on compare different
+            # instructions (functional mismatch). Encodings may legitimately
+            # differ (separately linked ELFs: data addresses in immediates).
+            if not same_instr(pc_e, pc_v):
                 n_desync += 1
                 if first_desync is None:
                     first_desync = (n_instrs, pc_e, asm_e, pc_v, asm_v)
@@ -236,10 +272,13 @@ def compare_fast(
     verilator_trace_file: pathlib.Path,
     match_file: pathlib.Path,
     verilator_addr_offset: int = 0,
+    cycle_stage: str = CYCLE_STAGE,
 ) -> tuple[CmpResult | None, bool]:
+    """cycle_stage: ETISS stage whose time is the retire time (Vicuna2: EX_stg, CVA6/Ara: COM_stage)."""
     addresses = read_addresses(verilator_dump_file, etiss_dump_file, verilator_addr_offset)
     if addresses is None:
         return None, False
+    symbols = (SymbolMap(etiss_dump_file), SymbolMap(verilator_dump_file, verilator_addr_offset))
     return analyze_traces(
-        etiss_timing_file, etiss_trace_file, verilator_trace_file, match_file, addresses
+        etiss_timing_file, etiss_trace_file, verilator_trace_file, match_file, addresses, cycle_stage, symbols
     )

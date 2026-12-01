@@ -32,3 +32,18 @@ Evidence for each model change is in [scripts/cs-diff.md](scripts/cs-diff.md).
 - `/calib-loop`: edit → regenerate → rebuild → regress against the last result
 - `/investigate-mismatch <t>`: narrow a per-instruction diff down to an RTL cause
 - `/new-pattern <name>`: add and build a `calib_*.S` pattern
+
+## Ara (CVA6 + Ara, 2 lanes, VLEN 2048) — second platform
+
+Timing description and model status: [rtl/ara/TIMING.md](rtl/ara/TIMING.md).
+
+```sh
+scripts/build_ara_verilator.sh                    # RTL model -> rtl/ara/build/2_lanes (Ara's own Verilator)
+python3 scripts/make_rv64v_arch.py                # ETISS arch RV64IMACFDV_zvl2048b (from RV64IMACFD + zvl128b; M2-ISA-R etiss_writer is broken)
+etiss-pe/gen_ara.sh && etiss-pe/etiss-perf-sim/rebuild.sh   # perf model Ara_zvl2048b (CVA6_Ara.corePerfDsl)
+cd programs/build-ara && make                     # cmake -DPLATFORM=ara, toolchain ~/opt/rv64gcv (medany newlib)
+cd scripts/comparison_ara && python3 runner.py --suite simple-patterns   # or -t <embench>
+```
+- RV64 patterns: `programs/src/simple-patterns/src-ara/`. Retire stage on the ETISS side: `COM_stage`.
+- Instruction groups are generated: edit `scripts/gen_ara_instr_groups.py`, not `Ara_Instructions.corePerfDsl`.
+- C++ models: `etiss-pe/.../externalModels/include/models/Ara/`.

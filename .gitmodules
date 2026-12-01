@@ -22,3 +22,6 @@
 [submodule "programs/src/tiny/tflite-micro"]
 	path = programs/src/tiny/tflite-micro
 	url = https://github.com/tensorflow/tflite-micro.git
+[submodule "rtl/ara/ara"]
+	path = rtl/ara/ara
+	url = git@github.com:pulp-platform/ara.git
