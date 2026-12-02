@@ -3,7 +3,7 @@
 Goal: the ETISS performance model of CV32E40X + Vicuna2 (`zvl128b` only) should match the Verilator RTL cycle for cycle.
 The current state, the next steps, the RTL facts and the change history are in [SUMMARY.md](SUMMARY.md).
 Read only the section you need, e.g. `sed -n '/^## RTL facts/,/^## Changes/p' SUMMARY.md`.
-Evidence for each model change is in [scripts/cs-diff.md](scripts/cs-diff.md).
+Evidence for each model change: Vicuna2 in [scripts/cs-diff_vicuna2.md](scripts/cs-diff_vicuna2.md), Ara in [scripts/cs-diff_ara.md](scripts/cs-diff_ara.md).
 
 ## Where things are
 
@@ -24,7 +24,8 @@ Evidence for each model change is in [scripts/cs-diff.md](scripts/cs-diff.md).
 - Don't rerun Verilator when `/mnt/traces_ram/verilator/<t>_Verilator_trace.txt` exists.
 - Known RTL bug, not a model error: the RTL hangs on a second `vredsum` followed by `vmv.x.s`.
 - Each model change needs an RTL root cause (waveform or a minimal pattern), not curve fitting.
-  Log it in `scripts/cs-diff.md` and add a row to the history table in SUMMARY.md.
+  Vicuna2: log it in `scripts/cs-diff_vicuna2.md` and add a row to the history table in SUMMARY.md.
+  Ara: log it in `scripts/cs-diff_ara.md` and update `ARA_SUMMARY.md` (state table and change history).
 - Don't commit unless asked. Work stays on branch `v2`.
 
 ## Skills
@@ -35,7 +36,7 @@ Evidence for each model change is in [scripts/cs-diff.md](scripts/cs-diff.md).
 
 ## Ara (CVA6 + Ara, 2 lanes, VLEN 2048) — second platform
 
-Timing description and model status: [rtl/ara/TIMING.md](rtl/ara/TIMING.md).
+Model status, changes and open points: [ARA_SUMMARY.md](ARA_SUMMARY.md). Timing description: [rtl/ara/TIMING.md](rtl/ara/TIMING.md).
 
 ```sh
 scripts/build_ara_verilator.sh                    # RTL model -> rtl/ara/build/2_lanes (Ara's own Verilator)
@@ -45,5 +46,10 @@ cd programs/build-ara && make                     # cmake -DPLATFORM=ara, toolch
 cd scripts/comparison_ara && python3 runner.py --suite simple-patterns   # or -t <embench>
 ```
 - RV64 patterns: `programs/src/simple-patterns/src-ara/`. Retire stage on the ETISS side: `COM_stage`.
+- Ara ELFs are linked with 64 B section alignment and without linker relaxation, so caches and instruction streams line up with the ETISS ELFs (see ARA_SUMMARY.md).
+- Ara calibration: the runner also writes the RTL event trace `/mnt/traces_ram/ara/<t>_Ara_atrace.txt`.
+  `scripts/calib/ara_atrace.py <t>` (RTL timeline); `ARA_MODEL_TRACE=<f> runner.py ...` and then
+  `scripts/calib/ara_model_vs_rtl.py <t> <f>` (model vs RTL per vector instruction).
+  `scripts/calib/ara_rebuild_cmp.sh [--gen] --suite simple-patterns` (rebuild and compare, CPI/ASD lines only).
 - Instruction groups are generated: edit `scripts/gen_ara_instr_groups.py`, not `Ara_Instructions.corePerfDsl`.
 - C++ models: `etiss-pe/.../externalModels/include/models/Ara/`.

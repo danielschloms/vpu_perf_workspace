@@ -47,6 +47,7 @@ module ara_tb_verilator #(
         $info("Core Test ", $sformatf("*** SUCCESS *** (tohost = %0d)", (exit_o >> 1)));
       end
       if (itrace_fd != 0) $fclose(itrace_fd);
+      if (atrace_fd != 0) $fclose(atrace_fd);
       $finish(exit_o >> 1);
     end
   end
@@ -75,6 +76,57 @@ module ara_tb_verilator #(
                   n_instr[31:0], cycle, cycle - last_commit_cycle);
           last_commit_cycle = cycle;
         end
+      end
+    end
+  end
+
+  // Ara event trace (+atrace=<file>), same cycle count as the itrace:
+  //   <cycle> A <insn>                     CVA6 -> Ara request accepted by the dispatcher
+  //   <cycle> D <state>                    dispatcher state (0 normal, 1 wait_idle, 2 wait_idle_flush, 3 reshuffle)
+  //   <cycle> Q <id> <op> <vd> <vs1> <vs2> <vl> <sew> <emul>
+  //                                        sequencer accepted a vinsn (incl. injected reshuffle uops)
+  //   <cycle> S <pe> <id> / E <pe> <id>    vinsn id starts / ends on PE (0..NrLanes-1 lanes,
+  //                                        then load, store, mask, slide)
+  int atrace_fd = 0;
+  logic [1:0] atr_state_q = '0;
+  logic [NrLanes+3:0][7:0] atr_running_q = '0;
+
+  initial begin
+    string path;
+    if ($value$plusargs("atrace=%s", path)) begin
+      atrace_fd = $fopen(path, "w");
+      if (atrace_fd == 0) $fatal(1, "cannot open atrace file %s", path);
+    end
+  end
+
+  always @(posedge clk_i) begin
+    if (rst_ni && atrace_fd != 0) begin
+      if (dut.i_ara_soc.i_system.i_ara.i_dispatcher.acc_req_i.req_valid &&
+          dut.i_ara_soc.i_system.i_ara.i_dispatcher.acc_resp_o.req_ready)
+        $fwrite(atrace_fd, "%0d A %08x\n", cycle, dut.i_ara_soc.i_system.i_ara.i_dispatcher.acc_req_i.insn);
+      if (dut.i_ara_soc.i_system.i_ara.i_dispatcher.state_q != atr_state_q) begin
+        $fwrite(atrace_fd, "%0d D %0d\n", cycle, dut.i_ara_soc.i_system.i_ara.i_dispatcher.state_q);
+        atr_state_q <= dut.i_ara_soc.i_system.i_ara.i_dispatcher.state_q;
+      end
+      if (dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_valid_i &&
+          dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_ready_o)
+        $fwrite(atrace_fd, "%0d Q %0d %0d %0d %0d %0d %0d %0d %0d\n", cycle,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.vinsn_id_n,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.op,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.vd,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.vs1,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.vs2,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.vl,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.vtype.vsew,
+                dut.i_ara_soc.i_system.i_ara.i_sequencer.ara_req_i.emul);
+      for (int p = 0; p < NrLanes + 4; p++) begin
+        for (int v = 0; v < 8; v++) begin
+          if (dut.i_ara_soc.i_system.i_ara.i_sequencer.pe_vinsn_running_q[p][v] && !atr_running_q[p][v])
+            $fwrite(atrace_fd, "%0d S %0d %0d\n", cycle, p, v);
+          if (!dut.i_ara_soc.i_system.i_ara.i_sequencer.pe_vinsn_running_q[p][v] && atr_running_q[p][v])
+            $fwrite(atrace_fd, "%0d E %0d %0d\n", cycle, p, v);
+        end
+        atr_running_q[p] <= dut.i_ara_soc.i_system.i_ara.i_sequencer.pe_vinsn_running_q[p];
       end
     end
   end

@@ -17,6 +17,6 @@ description: Regenerate, rebuild and regress the Vicuna2 perf model after a DSL,
    `diff <(cut -c1-60 scripts/calib/results/regress_<prev>.txt) <(cut -c1-60 scripts/calib/results/regress_<X>.txt)`
    plus the `total ASD` line.
 5. If the change targets Embench (qrduino, picojpeg, …), run `python3 scripts/calib/embench.py > $SCRATCH/emb.out` and diff it against `results/embench_U.txt` (or the latest).
-6. If the total got worse, revert or investigate before stacking more changes. If it improved, append a history row to SUMMARY.md and an entry to `scripts/cs-diff.md`.
+6. If the total got worse, revert or investigate before stacking more changes. If it improved, append a history row to SUMMARY.md and an entry to `scripts/cs-diff_vicuna2.md`.
 
 `$SCRATCH` = the session scratchpad directory.

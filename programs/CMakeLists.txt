@@ -61,6 +61,11 @@ if(PLATFORM STREQUAL "ara")
     # Ara links at 0x80000000: medlow cannot address it. Same flags for ETISS
     # targets, so that both binaries contain the same code.
     add_compile_options(-mcmodel=medany)
+    # No linker relaxation: ETISS and RTL ELFs place data differently, and gp/call relaxation
+    # would then turn different auipc pairs into single instructions on each side (the two
+    # instruction streams would no longer match one to one).
+    add_compile_options(-mno-relax)
+    add_link_options(-Wl,--no-relax)
 else()
     set(RISCV_ARCH "rv32im_zve32x" CACHE STRING "RISC-V architecture config")
     set(RISCV_ABI "ilp32" CACHE STRING "RISC-V ABI")

@@ -3,7 +3,7 @@
 #    M-mode via mret; main's return value is written to the EOC register
 #    (0xD0000000), which ends the Verilator simulation with that exit code.
 #  - init.c: rvtest_init() hook, clears .bss (crt0.S does not).
-#  - link.ld: arch.link.ld with sections aligned to the AXI width (4 * lanes bytes).
+#  - link.ld: arch.link.ld with sections aligned to max(AXI width (4 * lanes bytes), 64 B).
 cmake_minimum_required(VERSION 3.10)
 project(bsp_Ara C ASM)
 
@@ -12,6 +12,12 @@ set(ARA_NR_LANES "2" CACHE STRING "Ara lanes (section alignment of the linker sc
 set(ARA_COMMON "${ARA_ROOT}/apps/common")
 
 math(EXPR ARA_ALIGNMENT "4 * ${ARA_NR_LANES}")
+# At least 64 B: CVA6's D$ has 32 B lines (I$ 16 B). The ETISS ELF links its sections on such
+# boundaries, so the caches see the same line phase on both sides (matmult-int: ResultArray at
+# 16 mod 32 made the scalar D$ misses fall into different loop iterations than in ETISS).
+if(ARA_ALIGNMENT LESS 64)
+    set(ARA_ALIGNMENT 64)
+endif()
 file(READ "${ARA_COMMON}/arch.link.ld" _ld)
 string(REPLACE "ALIGNMENT" "${ARA_ALIGNMENT}" _ld "${_ld}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/link.ld" "${_ld}")

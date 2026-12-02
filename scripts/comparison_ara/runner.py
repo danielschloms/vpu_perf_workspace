@@ -16,6 +16,7 @@ For each target:
 
 Traces under --trace-root (default /mnt/traces_ram, must be tmpfs):
     <root>/etiss/<t>_etiss/  <root>/ara/<t>_Ara_trace.txt  <root>/match/<t>_ara_match.txt
+    <root>/ara/<t>_Ara_atrace.txt: Ara event trace (scripts/calib/ara_atrace.py)
 
 Usage:
     python3 runner.py --suite simple-patterns -t ara_alu --keep-traces
@@ -123,10 +124,15 @@ def compare_target(args, target: str) -> bool:
 
     if not run("etiss", etiss_cmd(d / f"{target}_etiss", etiss_dir, target), cwd):
         return False
-    if args.rerun_verilator or not ara_trace.exists():
+    rtl_elf = d / f"{target}_verilator"
+    stale = ara_trace.exists() and ara_trace.stat().st_mtime < rtl_elf.stat().st_mtime
+    if stale:
+        warn(target, f"{ara_trace} is older than {rtl_elf.name}, rerunning the Ara model")
+    if args.rerun_verilator or stale or not ara_trace.exists():
         check_path(ARA_BIN)
         if not run("ara", [str(ARA_BIN), "-l", f"ram,{d / f'{target}_verilator'},elf",
-                           f"+itrace={ara_trace}"], cwd):
+                           f"+itrace={ara_trace}",
+                           f"+atrace={ara_trace.with_name(f'{target}_Ara_atrace.txt')}"], cwd):
             return False
     else:
         info(target, f"reusing {ara_trace}")

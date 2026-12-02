@@ -42,6 +42,8 @@ Straight-line test code shows I$ misses: *measured* +6 cycles about every 16 B o
 
 Answer latency by class:
 
+(Measured as the time from arrival to accept; CVA6 then commits at accept + 1. Model: AraModel.h.)
+
 | Class | Instructions | Answer |
 |---|---|---|
 | Arithmetic | VALU, VMFPU, SLDU, MASKU ops without scalar result | 1 cycle after acceptance (exceptions only at decode). *measured*: commits 0–3 cycles after the previous vector instruction |
@@ -132,24 +134,8 @@ Memory latency (AR → first R beat) through Ara's AXI path and the L2 SRAM: a f
 - AXI memory latency and contention between CVA6 and Ara on the shared mux.
 - CVA6 I$/D$ parameters for this configuration and the accuracy of the existing CVA6 model.
 
-## 8. Model status (2026-12-01)
+## 8. Model status
 
-First, uncalibrated version: `etiss-pe/code_gen/descriptions/core_perf_dsl/CVA6_Ara.corePerfDsl`
-(+ generated `Ara_Instructions.corePerfDsl`, C++ models in `models/Ara/`). It generates, builds and runs;
-ETISS and the RTL stay in step (no desync) on all `src-ara` patterns and on crc32, matmult-int, aha-mont64, edn.
-
-| Test | CPI ETISS | CPI RTL |
-|---|---|---|
-| ara_alu / ara_ldst / ara_mul / ara_sld | 5.15 / 5.75 / 5.14 / 6.19 | 7.45 / 8.98 / 4.85 / 6.35 |
-| ara_vl / ara_vset (mostly scalar) | 5.14 / 5.15 | 1.85 / 1.97 |
-| crc32 / aha-mont64 (scalar) | 5.05 / 5.33 | 1.49 / 1.48 |
-| matmult-int | 5.08 | 5.51 |
-
-Known problems, in order:
-1. **Scalar front end**: the CVA6 part (taken from `CVA6.corePerfDsl`) fetches one instruction every
-   5 cycles (`PC_stage` +5 per instruction, even for `c.nop`); the RTL commits ~1 per cycle. Fix first:
-   every other number is dominated by it.
-2. Answer/exec latencies are first guesses from section 3/5 (vset 4, load 6, store bytes/8 + 5, reduction
-   tail 170, reshuffle 3 + 11 per register); calibrate with the `src-ara` patterns.
-3. **edn fails its self-check on the Ara RTL** (memcmp of the 1600-byte output, ETISS passes). Suspect:
-   coherence between Ara's vector stores (bypass the D$) and CVA6 scalar loads, or an RTL bug.
+Current numbers, model structure, change history and open points: [ARA_SUMMARY.md](../../ARA_SUMMARY.md).
+Evidence for every rule: `scripts/cs-diff_ara.md`. Note: CVA6 commits **every** vector instruction at
+accept + 1; Ara's latencies (section 3) appear as a later accept.

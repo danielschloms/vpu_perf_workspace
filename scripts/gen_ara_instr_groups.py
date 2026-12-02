@@ -20,7 +20,7 @@ OUT = ROOT / "etiss-pe/code_gen/descriptions/core_perf_dsl/Ara_Instructions.core
 # AraModel.h / AraDelays.h enums
 UNIT = dict(VALU=0, VMFPU=1, VLDU=2, VSTU=3, SLDU=4, MASKU=5, NONE=6)
 ANS = dict(ARITH=0, VSET=1, LOAD=2, STORE=3, ELEM=4, SCALAR=5, CSR=6)
-EXEC = dict(PLAIN=0, NARROW=1, WIDE=2, DIV=3, RED=4, SLIDE=5, MASK=6, ELEM_MEM=7, GATHER=8)
+EXEC = dict(PLAIN=0, NARROW=1, WIDE=2, DIV=3, RED=4, SLIDE=5, MASK=6, ELEM_MEM=7, GATHER=8, SLIDEUP=9)
 OP_VS1, OP_VS2, OP_VS3, OP_VD, OP_VD_MASK, OP_SRC_MASK = 1, 2, 4, 8, 16, 32
 UA_UNIT = dict(VALU="uA_A_VALU", VMFPU="uA_A_VMFPU", VLDU="uA_A_VLDU", VSTU="uA_A_VSTU",
                SLDU="uA_A_SLDU", MASKU="uA_A_MASKU")
@@ -82,7 +82,7 @@ def classify(n):
     # slides
     if re.fullmatch(r"v(f)?slide(1)?(up|down)_v[xif]", n):
         slide = "1" if "slide1" in n else ("X" if n.endswith("_vx") else "I")
-        return "SLIDE_" + slide, "SLDU", OP_VS2 | OP_VD, "ARITH", "SLIDE", 0, False, slide
+        return ("SLIDEUP_" if "up" in n else "SLIDE_") + slide, "SLDU", OP_VS2 | OP_VD, "ARITH", "SLIDEUP" if "up" in n else "SLIDE", 0, False, slide
     # reductions
     if re.fullmatch(r"v(w)?red\w+_vs", n):
         return "RED", "VALU", OP_VS1 | OP_VS2 | OP_VD | OP_VD_MASK, "ARITH", "RED", 0, False, None
@@ -147,6 +147,25 @@ def main():
            "    DivU (divu, remu, divuw, remuw),",
            "    Load (lw, lh, lhu, lb, lbu, ld, lwu),",
            "    Store (sb, sh, sw, sd),",
+           "    // compressed instructions (rd'/rs1'/rs2' = field + 8) and FP loads/stores",
+           "    CLoad (cld, clw, cfld),",
+           "    CLoadSp (cldsp, clwsp, cfldsp),",
+           "    FLoad (fld, flw),",
+           "    CStore (csd, csw),",
+           "    CStoreSp (csdsp, cswsp),",
+           "    FStore (cfsd, cfsdsp, fsd, fsw),",
+           "    CArith_0 (cli, clui),",
+           "    CArith_Rs1 (caddi, caddiw, cslli),",
+           "    CArith_Rs1P (candi, csrai, csrli),",
+           "    CArith_Sp (caddi16sp),",
+           "    CArith_Spn (caddi4spn),",
+           "    CArith_Mv (cmv),",
+           "    CArith_Rs1_Rs2 (cadd),",
+           "    CArith_Rs1_Rs2P (caddw, cand, cor, csub, csubw, cxor),",
+           "    CBranch (cbeqz, cbnez),",
+           "    CJump (cj),",
+           "    CJumpR (cjr),",
+           "    CJalR (cjalr),",
            "    // Vector (Ara)"]
     names = sorted(groups)
     for i, g in enumerate(names):
@@ -163,15 +182,33 @@ def main():
             "    Mul : {uA_IScan, uA_OF_A, uA_OF_B, uA_Clobber, uA_MUL_I, uA_MUL_O, uA_Commit_Cb},",
             "    Div : {uA_IScan, uA_OF_A, uA_OF_B, uA_Clobber, uA_DIV, uA_Commit_Cb},",
             "    DivU : {uA_IScan, uA_OF_A, uA_OF_B, uA_Clobber, uA_DIVU, uA_Commit_Cb},",
-            "    Load : {uA_IScan, uA_OF_A, uA_Clobber, uA_LCtrl, uA_DCache, uA_LUnit, uA_Commit_Cb},",
-            "    Store : {uA_IScan, uA_OF_A, uA_OF_B, uA_SCtrl, uA_SUnit, uA_Commit},"]
+            "    Load : {uA_IScan, uA_OF_A, uA_Clobber, uA_A_VStWait, uA_LCtrl, uA_DCache, uA_LUnit, uA_Commit_Cb},",
+            "    CLoad : {uA_IScan, uA_OF_A, uA_Clobber, uA_A_VStWait, uA_LCtrl, uA_DCache, uA_LUnit, uA_Commit_Cb},",
+            "    CArith_0 : {uA_IScan, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Rs1 : {uA_IScan, uA_OF_A, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Rs1P : {uA_IScan, uA_OF_A, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Sp : {uA_IScan, uA_OF_A, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Spn : {uA_IScan, uA_OF_A, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Mv : {uA_IScan, uA_OF_B, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Rs1_Rs2 : {uA_IScan, uA_OF_A, uA_OF_B, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CArith_Rs1_Rs2P : {uA_IScan, uA_OF_A, uA_OF_B, uA_Clobber, uA_ALU_reg, uA_Commit_Cb},",
+            "    CBranch : {uA_IScan_br, uA_OF_A, uA_ALU_br, uA_Commit},",
+            "    CJump : {uA_IScan_j, uA_ALU_def, uA_Commit},",
+            "    CJumpR : {uA_IScan_jr, uA_OF_A, uA_ALU_def, uA_Commit},",
+            "    CJalR : {uA_IScan_jr, uA_OF_A, uA_Clobber, uA_ALU_jr, uA_Commit_Cb},",
+            "    CLoadSp : {uA_IScan, uA_OF_A, uA_Clobber, uA_A_VStWait, uA_LCtrl, uA_DCache, uA_LUnit, uA_Commit_Cb},",
+            "    FLoad : {uA_IScan, uA_OF_A, uA_A_VStWait, uA_LCtrl, uA_DCache, uA_LUnit, uA_Commit},",
+            "    Store : {uA_IScan, uA_OF_A, uA_OF_B, uA_A_VMemWait, uA_SCtrl, uA_SUnit, uA_Commit},",
+            "    CStore : {uA_IScan, uA_OF_A, uA_OF_B, uA_A_VMemWait, uA_SCtrl, uA_SUnit, uA_Commit},",
+            "    CStoreSp : {uA_IScan, uA_OF_A, uA_OF_B, uA_A_VMemWait, uA_SCtrl, uA_SUnit, uA_Commit},",
+            "    FStore : {uA_IScan, uA_A_VMemWait, uA_SCtrl, uA_SUnit, uA_Commit},"]
     for i, g in enumerate(names):
         (kind, unit, ops, ans, exe, lw, writes_rd, slide), f = attrs[g]
         uas = ["uA_IScan"]
         if "rs1" in f: uas.append("uA_OF_A")
         if "rs2" in f: uas.append("uA_OF_B")
         if writes_rd: uas.append("uA_Clobber")
-        uas += ["uA_ALU_def", "uA_A_Disp", "uA_A_DispCom"]
+        uas += ["uA_ALU_def", "uA_A_Pres", "uA_A_Disp", "uA_A_DispCom"]
         if ans == "SCALAR": uas.append("uA_A_DispSrc")
         if ans == "STORE": uas.append("uA_A_DispChain")
         uas.append("uA_Commit_X" if writes_rd else "uA_Commit")
@@ -179,7 +216,7 @@ def main():
             uas += ["uA_A_Start", UA_UNIT[unit], "uA_A_Done"]
         out.append(f"    {g} : {{{', '.join(uas)}}}" + ("," if i + 1 < len(names) else ""))
     out += ["}", "", "TraceValueMapping {",
-            "    [ALL] : {pc = \"$pc\"},",
+            "    [ALL] : {pc = \"$pc\", isize = \"((0b$code & 3) == 3 ? 4 : 2)\"},",
             "    Arith_0 : {rd = \"$bitfield{rd}\"},",
             "    Arith_Rs1 : {rs1 = \"$bitfield{rs1}\", rd = \"$bitfield{rd}\"},",
             "    Arith_Rs1_Rs2 : {rs1 = \"$bitfield{rs1}\", rs2 = \"$bitfield{rs2}\", rd = \"$bitfield{rd}\"},",
@@ -190,7 +227,24 @@ def main():
             "    Div : {rs1 = \"$bitfield{rs1}\", rs2 = \"$bitfield{rs2}\", rd = \"$bitfield{rd}\", rs1_data = \"$reg{$bitfield{rs1}}\", rs2_data = \"$reg{$bitfield{rs2}}\"},",
             "    DivU : {rs1 = \"$bitfield{rs1}\", rs2 = \"$bitfield{rs2}\", rd = \"$bitfield{rd}\", rs1_data = \"$reg{$bitfield{rs1}}\", rs2_data = \"$reg{$bitfield{rs2}}\"},",
             "    Load : {rs1 = \"$bitfield{rs1}\", rd = \"$bitfield{rd}\", addr = \"($reg{$bitfield{rs1}} + $bitfield{imm})\"},",
-            "    Store : {rs1 = \"$bitfield{rs1}\", rs2 = \"$bitfield{rs2}\"},"]
+            "    Store : {rs1 = \"$bitfield{rs1}\", rs2 = \"$bitfield{rs2}\"},",
+            "    CLoad : {rs1 = \"($bitfield{rs1} + 8)\", rd = \"($bitfield{rd} + 8)\", addr = \"($reg{$bitfield{rs1} + 8} + $bitfield{uimm})\"},",
+            "    CLoadSp : {rs1 = \"2\", rd = \"$bitfield{rd}\", addr = \"($reg{2} + $bitfield{uimm})\"},",
+            "    FLoad : {rs1 = \"$bitfield{rs1}\", addr = \"($reg{$bitfield{rs1}} + $bitfield{imm})\"},",
+            "    CStore : {rs1 = \"($bitfield{rs1} + 8)\", rs2 = \"($bitfield{rs2} + 8)\"},",
+            "    CStoreSp : {rs1 = \"2\", rs2 = \"$bitfield{rs2}\"},",
+            "    CArith_0 : {rd = \"$bitfield{rd}\"},",
+            "    CArith_Rs1 : {rs1 = \"$bitfield{rs1}\", rd = \"$bitfield{rs1}\"},",
+            "    CArith_Rs1P : {rs1 = \"($bitfield{rs1} + 8)\", rd = \"($bitfield{rs1} + 8)\"},",
+            "    CArith_Sp : {rs1 = \"2\", rd = \"2\"},",
+            "    CArith_Spn : {rs1 = \"2\", rd = \"($bitfield{rd} + 8)\"},",
+            "    CArith_Mv : {rs2 = \"$bitfield{rs2}\", rd = \"$bitfield{rd}\"},",
+            "    CArith_Rs1_Rs2 : {rs1 = \"$bitfield{rd}\", rs2 = \"$bitfield{rs2}\", rd = \"$bitfield{rd}\"},",
+            "    CArith_Rs1_Rs2P : {rs1 = \"($bitfield{rd} + 8)\", rs2 = \"($bitfield{rs2} + 8)\", rd = \"($bitfield{rd} + 8)\"},",
+            "    CBranch : {rs1 = \"($bitfield{rs1} + 8)\", brTarget = \"$pc + (((int16_t)($bitfield{imm} << 7)) >> 7)\", imm = \"($bitfield{imm} | (($bitfield{imm} & 0x100) ? 0xFFFFFFFFFFFFFE00 : 0))\"},",
+            "    CJump : {rd = \"0\", brTarget = \"$pc + (((int16_t)($bitfield{imm} << 4)) >> 4)\", imm = \"($bitfield{imm} | (($bitfield{imm} & 0x800) ? 0xFFFFFFFFFFFFF000 : 0))\"},",
+            "    CJumpR : {rs1 = \"$bitfield{rs1}\", rd = \"0\", brTarget = \"($reg{$bitfield{rs1}} & -2ULL)\", imm = \"0\"},",
+            "    CJalR : {rs1 = \"$bitfield{rs1}\", rd = \"1\", brTarget = \"($reg{$bitfield{rs1}} & -2ULL)\", imm = \"0\"},"]
     for i, g in enumerate(names):
         (kind, unit, ops, ans, exe, lw, writes_rd, slide), f = attrs[g]
         tv = {r: (f'"$bitfield{{{r}}}"' if r in f else '"0"') for r in ("vs1", "vs2", "vs3", "vd")}

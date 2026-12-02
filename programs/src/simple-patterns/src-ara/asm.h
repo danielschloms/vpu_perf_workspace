@@ -10,7 +10,7 @@
 
 #define PROLOGUE        \
   .text;                \
-  .align 2;             \
+  .balign 64; /* same I$ line offset in the ETISS and RTL ELFs */ \
   .globl main;          \
   .type main, @function;\
 main:                   \

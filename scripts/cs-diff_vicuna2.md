@@ -46,6 +46,65 @@ Register numbers are relative to `vs2`.
 
 **Follow-up: unit-stride misalignment (fix 2).** `vectorLSUnitDelay` was added to `PER_BATCH_DELAY_MODELS`. `V_Load`/`V_Store` now use the new `V1_Unpack_Unit` resource (model `models/Vicuna2/VectorLSUnitDelay.h`, trace `rs1_data`) instead of `V1_Unpack_Fixed`, so their unpack delay is generated as `vectorLSUnitDelay.getDelay(batch_i, <n_batches>)`. The script itself needed no other change: the new resource name already matches `UNPACK_CALC_RE` and `BATCH_START_RE`.
 
+## Calibration against the RTL
+
+Further changes to the generated code, each traced to a root cause in the RTL. Each was measured with Verilator: the instruction trace, and for the pipeline-timing rules the VCD waveform. Unless noted, a change is a config table in the script.
+
+| Change | Config / function | Generated code | RTL root cause |
+|---|---|---|---|
+| Widening `.vx` runs 2·LMUL batches like `.vv`. | `BATCH_COUNT` | Batch loop bound | Widening `.vx` and `.vv` decode identically: one batch per destination register. |
+| Widening: batch i reads source register i/2. | `GROUP_BATCH_GETTERS` (`_WIDENING_GETTERS`) | `getVs1/2(batch_i / 2)` | One source read every second batch. |
+| Narrowing runs 2·LMUL batches; destination register i/2 is written after batch i+1. | `BATCH_COUNT`, `NARROWING_GROUPS` | `if (batch_i % 2) …setVd(batch_i / 2, …)` | The unpack reads the 2·LMUL wide source registers one by one (waveform: 4 reads, 4 cycles apart, at e16/m2). |
+| V2 dispatch is 3 cycles after the previous instruction's last unpack. | `add_cross_pipeline_dependencies()` | `perfModel->V2_Unpack_stg + 3` in `n_V_DISP_stg` | Waveform: queue pop 5 cycles after the last register read. |
+| WAW: dispatch waits until the earlier V2 result is 2 cycles past readable. | `WAW_EXTRA_DELAY` | `setVd(batch_i, n_V2_Pack, 2)` | The pending-write bit clears on the granted register write, and the dispatcher checks only WAW. |
+| The vector unit receives an instruction only when it leaves scalar ID. | `add_cross_pipeline_dependencies()`, `SCALAR_ID_LEAVE` | `n_V_ID_stg` includes `std::max(n_ID_stg + 1, getWbFreeSignal()) - 1` | X-interface issue happens in ID; an in-order scalar core holds it behind a stalled vector instruction. |
+| An instruction takes its predecessor's queue slot 2 cycles before that one reaches `V_DISP_stg`; dispatch stays in order. | `QUEUE_FREE_BEFORE_DISPATCH` | `n_V_IQ_stg`: `max(V_DISP_stg, 2) - 2`; `n_V_DISP_stg`: `V_DISP_stg + 1` | Waveform: a 4-entry fall-through queue is popped 1 cycle after issue, and the scalar core retires 1 cycle after the pop. `V_DISP_stg` (start of unpack) lies 2 cycles after the pop. |
+| Register writes of both pipelines share one write port; the older instruction wins. | `SHARED_WRITE_PORT` | `n_X_Pack = claimWritePort(n_X_Pack)` before each `setVd(batch_i, …)` | `VPORT_WR_CNT = 1`; the arbiter grants by age. |
+| Per-batch delays for slide-down and reductions. | `PER_BATCH_DELAY_MODELS` (+ `vectorSldDownDelay`, `vectorRedDelay`) | `getDelay(batch_i, n)` | See the model table below. |
+
+Two experiments in between were reverted because the waveform contradicted them:
+- dispatching V2 instructions early into a pipeline input register;
+- splitting WAW into a dispatch part and an unpack part.
+
+The queue-slot rule above replaces both.
+
+### Model and DSL changes this relies on
+
+Models are in `externalModels/include/models/Vicuna2/`; DSL files are in `code_gen/descriptions/core_perf_dsl/`.
+
+| Change | Where | RTL measurement |
+|---|---|---|
+| `getIndexVs2(batch)` (fix 1, see above). | `VectorBatchHandModel.h` | — |
+| Separate WAW readiness per register: `vectorRegisterWawReady`, `setVd(i, ts, wawDelay)`, `getMaxVdGroup*` use `maxWawTime`. | `VectorBatchHandModel.h` | See `WAW_EXTRA_DELAY`. |
+| Reductions check WAW on vd only (`getMaxVdReg`, `uA_V_DISP_Req_MaxVdReg`, `uA_V_DEC_ID_DISP_RED_`). | Header, `Vicuna2_Pipeline`, `Vicuna2_uAMapping` | `vproc_pending_wr.sv` marks a single register for REDSUM/REDMINMAX. |
+| `claimWritePort(cycle)` | `VectorBatchHandModel.h` | See `SHARED_WRITE_PORT`. |
+| Unit-stride delay: `max(1, VLEN·EMUL/32)` words with EMUL = EEW/SEW·LMUL; whole-register accesses (`lsWhole`) always use a full register; misaligned is 3 per word, minus 1 on the last. | `VectorLSUnitDelay.h`; trace `rs1_data, vtype, lsWidth, lsWhole` | `calib_frac`: EMUL 1, ½, ¼ → 11, 9, 8 cycles. |
+| Mask loads/stores (`vlm`/`vsm`) use the unit-stride model with EEW = 8. | `V_Load_Mask`, `V_Store_Mask` | `load_gather_store`: `vlm` at e16 = 9, at e32 = 8 cycles. |
+| Slide-down skips `min(⌊offset_bytes/4⌋, group_words − 1)` extra cycles in the first batch; `vslide1down` skips none. | `VectorSldDownDelay.h`, trace `sldOffset` (subsets `V_SLD_AMT_X/I/1`) | `load_sld_store` |
+| Reductions add log₂(32/SEW) cycles in the last batch. | `VectorRedDelay.h`, `V2_REDSUM`/`V2_REDMINMAX` | +2 at e8, +1 at e16, 0 at e32. |
+| `vmv.x.s` unpacks element 0 only (1 cycle). | `V2_Unpack_Elem0` | — |
+| `vmv.x.s`, `vcpop` and `vfirst` write their scalar result (`uA_V2_Pack_X`, `V2_Pack_X (2)`). | `Vicuna2_Pipeline`, `Vicuna2_uAMapping` | A dependent scalar instruction can leave ID 1 cycle after the scalar pipeline is released. |
+| `vset*` releases its successors from its actual ID time (`uA_EX_VsetIssue`). | `CV32E40X_Vicuna2` | — |
+| Vector instructions that read `x[rs1]` wait for it in scalar ID (`uA_V_SCALAR_RS1_`). Groups with `.vi`/`.wi` forms are excluded. | `Vicuna2_uAMapping` | `calib_xdep`: load-use stalls 1 cycle (RTL `source_xreg_valid`). |
+| A CSR instruction on a vector CSR delays the next vector instruction by 1 cycle (`csrAddr`, `uA_EX_VCsrIssue`, `uA_ID_Req_VCsrSignal`). | `CV32E40X_Vicuna2`, header | `calib_xdep`: `csrr vlenb` followed by any vector instruction (RTL `csr_access_stall`). |
+
+### Calibration patterns
+
+These are in `programs/src/simple-patterns/src/`. They aren't in `runner.py`'s `SIMPLE_PATTERNS_TESTS` yet.
+
+| Pattern | Covers |
+|---|---|
+| `load_store_misaligned` | Misaligned unit-stride, strided and segment accesses |
+| `calib_widening` | Throughput of widening multiply and ALU ops |
+| `calib_v2dep`, `calib_deplat`, `calib_chain`, `calib_fir` | V2 RAW and WAW latencies, V2 → V1 |
+| `calib_red1`–`calib_red6` | Reductions and `vmv.x.s` |
+| `calib_frac` | Fractional-EMUL unit-stride loads and stores |
+| `calib_war` | Loads behind queued V2 work (no WAR check in the RTL) |
+| `calib_edn` | The inner loop of edn |
+| `calib_xdep` | Scalar → vector dependencies (load-use, vector CSR reads) |
+
+The RTL waveform for a pattern comes from adding `--trace <file>.vcd` to the Verilator command line. Tracing is compiled into the model.
+
 ## Behaviour changes besides the output
 
 | | Before | After |
